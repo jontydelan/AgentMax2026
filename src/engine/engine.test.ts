@@ -13,6 +13,8 @@ import {
   runScenarioSandbox,
   runShockImpactAnalysis,
 } from './agentWorkflow.ts';
+import { createBudgetMcpRuntime } from '../mcp/budgetMcpServer.ts';
+import { ALL_CHANNELS, Channel } from './types.ts';
 
 const assetsDir = path.resolve(process.cwd(), 'public/assets/aistudio');
 const annualPlan = parseAnnualPlanCsv(
@@ -204,6 +206,173 @@ test('quantifies resultant impact of injected shocks in Shock Lab deterministica
   assert.ok(impact.revenueRecoveredInr > 0, 'War Room mitigation must recover positive revenue');
   assert.ok(impact.mitigatedFyRoas > impact.unmitigatedFyRoas, 'Mitigated FY ROAS must exceed unmitigated FY ROAS');
   assert.equal(impact.channelShifts.length, 4, 'Expected 4 channel net-shift rows');
+});
+
+test('decisively trims Affiliate Partners and rebalances capital OUT when Affiliate underperforms / suffers CAC shock', () => {
+  const impact = runShockImpactAnalysis(dailyMetrics, annualPlan, constraints, {
+    cutoffDate: '2026-06-30',
+    customShock: {
+      enabled: true,
+      channel: 'Affiliate_Partners',
+      productTier: 'Premium_Loans',
+      cacIncreasePct: 0.6,
+      durationDays: 14,
+      label: 'Affiliate Conversion Drop',
+    },
+  });
+
+  assert.ok(
+    impact.shockedSegmentTrimInr < -500_000,
+    `Shocked Affiliate_Partners/Premium_Loans must be decisively trimmed, got ${impact.shockedSegmentTrimInr}`
+  );
+
+  const affiliateChannelShift = impact.channelShifts.find(
+    (c) => c.channel === 'Affiliate_Partners'
+  )!;
+  assert.ok(
+    affiliateChannelShift.netShiftInr < -500_000,
+    `Affiliate_Partners net channel shift must be strictly negative during Affiliate shock, got ${affiliateChannelShift.netShiftInr}`
+  );
+  assert.ok(
+    impact.revenueRecoveredInr > 0,
+    `Rebalancing out of shocked Affiliate should recover positive revenue, got ${impact.revenueRecoveredInr}`
+  );
+  assert.ok(
+    impact.mitigatedFyRoas > impact.unmitigatedFyRoas,
+    'Mitigated FY ROAS must exceed unmitigated ROAS under Affiliate shock'
+  );
+  assert.ok(impact.shockedRun.allGuardrailsPassed, 'All hard guardrails must pass');
+});
+
+test('rebalances capital OUT of every single channel when that channel suffers a +55% CAC shock', () => {
+  const tierByChannel: Record<Channel, 'Premium_Loans' | 'Credit_Cards'> = {
+    Paid_Search: 'Premium_Loans',
+    Programmatic_Display: 'Credit_Cards',
+    Paid_Social: 'Credit_Cards',
+    Affiliate_Partners: 'Premium_Loans',
+  };
+
+  for (const ch of ALL_CHANNELS) {
+    const impact = runShockImpactAnalysis(dailyMetrics, annualPlan, constraints, {
+      cutoffDate: '2026-05-31',
+      customShock: {
+        enabled: true,
+        channel: ch,
+        productTier: tierByChannel[ch],
+        cacIncreasePct: 0.55,
+        durationDays: 14,
+        label: `${ch} Shock Test`,
+      },
+    });
+
+    const chShift = impact.channelShifts.find((c) => c.channel === ch)!;
+    assert.ok(
+      impact.shockedSegmentTrimInr < 0,
+      `Shocked segment in ${ch} must be trimmed (got ${impact.shockedSegmentTrimInr})`
+    );
+    assert.ok(
+      chShift.netShiftInr < 0,
+      `Net channel shift for shocked ${ch} must be strictly negative (got ${chShift.netShiftInr})`
+    );
+    assert.ok(
+      impact.shockedRun.allGuardrailsPassed,
+      `Guardrails must pass for ${ch} shock`
+    );
+  }
+});
+
+test('parses underperforming Affiliate prompt and rebalances Affiliate budget into Paid Social', () => {
+  const prompt =
+    'Affiliate Partners is underperforming — cut Affiliate by 20% and shift capital to Paid Social';
+  const parsed = parseScenarioPromptDeterministic(prompt);
+
+  assert.equal(parsed.intentType, 'simulation');
+  assert.equal(parsed.channelDirectives?.Affiliate_Partners?.action, 'trim');
+  assert.equal(parsed.channelDirectives?.Paid_Social?.action, 'boost');
+
+  const baseRun = runOptimizationWorkflow(dailyMetrics, annualPlan, constraints, {
+    cutoffDate: '2026-06-30',
+  });
+  const scenario = runScenarioSandbox(dailyMetrics, annualPlan, constraints, baseRun, prompt, parsed);
+
+  const affDelta = scenario.simulatedOptimization.allocations
+    .filter((a) => a.channel === 'Affiliate_Partners')
+    .reduce((s, a) => s + a.deltaInr, 0);
+  const socialDelta = scenario.simulatedOptimization.allocations
+    .filter((a) => a.channel === 'Paid_Social')
+    .reduce((s, a) => s + a.deltaInr, 0);
+
+  assert.ok(affDelta < -1_000_000, `Expected Affiliate Partners cut, got ${affDelta}`);
+  assert.ok(socialDelta > 1_000_000, `Expected Paid Social boost, got ${socialDelta}`);
+  assert.ok(scenario.simulatedOptimization.allGuardrailsPassed, 'All guardrails must pass');
+});
+
+test('executes real MCP Server + Client tools over InMemoryTransport end-to-end', async () => {
+  const runtime = await createBudgetMcpRuntime(dailyMetrics, annualPlan, constraints);
+  try {
+    const tools = await runtime.listToolSummaries();
+    assert.equal(tools.length, 6, 'Expected 6 registered MCP calculation tools');
+
+    const anomaliesRes = await runtime.callTool('inspect_telemetry_and_anomalies', {
+      cutoffDate: '2026-06-30',
+      customShock: {
+        enabled: true,
+        channel: 'Affiliate_Partners',
+        productTier: 'Premium_Loans',
+        cacIncreasePct: 0.6,
+        durationDays: 14,
+      },
+    });
+    assert.equal(anomaliesRes.isError, false);
+    assert.ok(Number(anomaliesRes.parsed.criticalCount) >= 1, 'Should flag Affiliate critical breach');
+
+    const effRes = await runtime.callTool('evaluate_segment_efficiency', {
+      cutoffDate: '2026-06-30',
+      customShock: {
+        enabled: true,
+        channel: 'Affiliate_Partners',
+        productTier: 'Premium_Loans',
+        cacIncreasePct: 0.6,
+        durationDays: 14,
+      },
+    });
+    assert.equal(effRes.isError, false);
+
+    const optRes = await runtime.callTool('run_constrained_rebalance', {
+      cutoffDate: '2026-06-30',
+      customShock: {
+        enabled: true,
+        channel: 'Affiliate_Partners',
+        productTier: 'Premium_Loans',
+        cacIncreasePct: 0.6,
+        durationDays: 14,
+      },
+      segmentActions: [
+        {
+          segmentKey: 'Affiliate_Partners__Premium_Loans',
+          action: 'trim',
+          targetShiftPct: 0.2,
+          reason: 'Affiliate conversion drop',
+        },
+      ],
+    });
+    assert.equal(optRes.isError, false);
+    const runId = String(optRes.parsed.runId);
+    assert.ok(runId.startsWith('RUN_'), 'MCP rebalance tool must return valid runId');
+
+    const valRes = await runtime.callTool('validate_reallocation_guardrails', { runId });
+    assert.equal(valRes.isError, false);
+    assert.equal(valRes.parsed.allHardGuardrailsPassed, true);
+
+    const cached = runtime.getCachedOptimization(runId);
+    assert.ok(cached, 'Cached optimization must be retrievable by runId');
+    const affNet = cached.allocations
+      .filter((a) => a.channel === 'Affiliate_Partners')
+      .reduce((s, a) => s + a.deltaInr, 0);
+    assert.ok(affNet < -500_000, `MCP Affiliate rebalance must cut Affiliate net spend (got ${affNet})`);
+  } finally {
+    await runtime.close();
+  }
 });
 
 

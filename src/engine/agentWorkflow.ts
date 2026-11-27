@@ -177,7 +177,8 @@ export function runOptimizationWorkflow(
       zScoreCriticalThreshold,
       lockedChannels,
     },
-    request.scenarioParams
+    request.scenarioParams,
+    request.agentDirectives
   );
 
   trace.push({
@@ -185,8 +186,8 @@ export function runOptimizationWorkflow(
     agent: 'Strategist',
     action: isScenario
       ? `Sandbox Optimization (${request.scenarioParams?.scenarioName})`
-      : 'Convex Diminishing-Returns Budget Solver',
-    toolName: isScenario ? 'simulate_what_if_scenario' : 'optimize_budget_allocation',
+      : 'Risk-Gated Diminishing-Returns Budget Solver',
+    toolName: isScenario ? 'simulate_executive_scenario' : 'run_constrained_rebalance',
     status: optimizerOut.relaxedConstraintsNote ? 'adjusted' : 'completed',
     durationMs: Math.max(11, Math.round(performance.now() - t2)),
     inputSummary: {
@@ -194,17 +195,21 @@ export function runOptimizationWorkflow(
       maxShiftCapPct: `${Math.round(maxBudgetShiftPct * 100)}%`,
       scenarioDeltaInr: request.scenarioParams?.budgetDeltaInr ?? 0,
       lockedChannelCount: lockedChannels.length + (request.scenarioParams?.frozenChannels.length ?? 0),
+      agentDirectivesCount:
+        Object.keys(request.agentDirectives?.segmentActions ?? {}).length +
+        Object.keys(request.agentDirectives?.channelActions ?? {}).length,
     },
     outputSummary: {
       capitalReallocatedInr: optimizerOut.capitalReallocatedInr,
       projectedIncrementalRevInr: Math.round(
         optimizerOut.totalOptimizedRemainingRevenueInr - optimizerOut.totalBaselineRemainingRevenueInr
       ),
-      convergenceStatus: 'KKT_OPTIMAL',
+      convergenceStatus: 'KKT_RISK_GATED_OPTIMAL',
     },
     note:
+      request.agentDirectives?.rationale ??
       optimizerOut.relaxedConstraintsNote ??
-      `Solved Lagrangian water-filling optimum across ${optimizerOut.remainingMonths.length} remaining fiscal months (${optimizerOut.remainingMonths.length * 12} cells).`,
+      `Solved risk-gated water-filling optimum across ${optimizerOut.remainingMonths.length} remaining fiscal months (${optimizerOut.remainingMonths.length * 12} cells).`,
   });
 
   // Node 4: Guardrail & Execution Validator (Deterministic)
@@ -367,6 +372,7 @@ export function runOptimizationWorkflow(
     narrativeSource: 'deterministic',
     appliedOverrides,
     appliedShock: request.customShock?.enabled ? request.customShock : null,
+    agentDirectivesApplied: request.agentDirectives ?? null,
   };
 }
 
@@ -480,12 +486,54 @@ export function parseScenarioPromptDeterministic(prompt: string): ScenarioParams
   if (/credit\s*card|\bcards?\b/i.test(lower)) priorityTiers.push('Credit_Cards');
   if (/basic\s*saving|\bsavings?\b/i.test(lower)) priorityTiers.push('Basic_Savings');
 
+  // Extract explicit channel trim/boost directives (e.g., "Affiliate is underperforming, cut by 20% and shift to Paid Social")
+  const channelDirectives: Partial<Record<Channel, { action: 'trim' | 'boost' | 'freeze' | 'auto'; targetShiftPct?: number; reason?: string }>> = {};
+  for (const [ch, regex] of channelKeywords) {
+    if (!regex.test(lower) || frozenChannels.includes(ch)) continue;
+    const trimNear = new RegExp(
+      `(?:cut|trim|reduce|pull|rebalance\\s+away\\s+from|decrease|slash|shift\\s+(?:out|away)\\s+from)[^.;]{0,35}(?:${regex.source})|(?:${regex.source})[^.;]{0,40}(?:underperform|lagging|bleeding|inefficient|cut|trim|reduce)`
+    );
+    const boostNear = new RegExp(
+      `(?:shift|redeploy|move|increase|boost|grow|scale|prioritize|allocate)[^.;]{0,35}(?:to|into|toward|towards)?\\s*(?:${regex.source})|(?:${regex.source})[^.;]{0,30}(?:boost|increase|scale|prioritize)`
+    );
+
+    const pctNear = lower.match(new RegExp(`(?:${regex.source})[^.;]{0,25}(\\d{1,2})\\s*%`)) ??
+      lower.match(new RegExp(`(\\d{1,2})\\s*%[^.;]{0,25}(?:${regex.source})`));
+    const targetShiftPct = pctNear
+      ? Math.min(0.35, Math.max(0.05, Number(pctNear[1]) / 100))
+      : undefined;
+
+    if (trimNear.test(lower)) {
+      channelDirectives[ch] = {
+        action: 'trim',
+        targetShiftPct: targetShiftPct ?? 0.2,
+        reason: `Executive directive to trim underperforming ${CHANNEL_LABELS[ch]}.`,
+      };
+    } else if (boostNear.test(lower) && !Object.prototype.hasOwnProperty.call(channelMaxShareCaps, ch)) {
+      channelDirectives[ch] = {
+        action: 'boost',
+        targetShiftPct: targetShiftPct ?? 0.15,
+        reason: `Executive directive to redeploy surplus toward ${CHANNEL_LABELS[ch]}.`,
+      };
+    }
+  }
+
+  // If user asked to cut a channel by % (e.g. "cut Affiliate by 20% and shift to Social") without a Rupee amount,
+  // ensure budgetDeltaInr stays 0 (rebalance, not envelope cut)
+  if (Object.keys(channelDirectives).length > 0 && !crMatch && !lakhMatch && !kMatch && !rawRupeeMatch) {
+    budgetDeltaInr = 0;
+  }
+
   // Build concise scenario name
   const tags: string[] = [];
   if (budgetDeltaInr !== 0) tags.push(formatInrCompact(budgetDeltaInr, true));
   if (targetMonths.size > 0) tags.push(targetMonths.size === 3 && targetMonths.has('2026-07') ? 'Q3' : `${targetMonths.size}M`);
   if (priorityTiers.length > 0) tags.push(TIER_LABELS[priorityTiers[0]]);
   if (frozenChannels.length > 0) tags.push(`Freeze ${CHANNEL_LABELS[frozenChannels[0]]}`);
+  const trimmedCh = (Object.keys(channelDirectives) as Channel[]).find(
+    (c) => channelDirectives[c]?.action === 'trim'
+  );
+  if (trimmedCh) tags.push(`Trim ${CHANNEL_LABELS[trimmedCh]}`);
   if (Object.keys(channelMaxShareCaps).length > 0) {
     const firstCh = Object.keys(channelMaxShareCaps)[0] as Channel;
     tags.push(`Cap ${CHANNEL_LABELS[firstCh]} ${Math.round((channelMaxShareCaps[firstCh] ?? 0.3) * 100)}%`);
@@ -506,6 +554,7 @@ export function parseScenarioPromptDeterministic(prompt: string): ScenarioParams
     frozenChannels,
     channelMaxShareCaps,
     priorityTiers,
+    channelDirectives,
     parsedBy: 'deterministic',
   };
 }
@@ -615,32 +664,14 @@ export function runScenarioSandbox(
 }
 
 /**
- * Deterministic Shock Stress-Test Analyzer for the dedicated Shock Lab page.
- * Compares pre-shock baseline vs unmitigated shock exposure vs autonomous War Room mitigation.
+ * Builds the structured ShockImpactResult from pre-shock and shocked OptimizationResults.
  */
-export function runShockImpactAnalysis(
-  dailyMetrics: DailyMetricRow[],
-  annualPlan: AnnualPlanRow[],
-  constraints: OperationalConstraints,
-  request: {
-    cutoffDate: string;
-    guardrailOverrides?: OptimizationRequest['guardrailOverrides'];
-    customShock: NonNullable<OptimizationRequest['customShock']>;
-  }
+export function buildShockImpactSummary(
+  preShockRun: OptimizationResult,
+  shockedRun: OptimizationResult,
+  activeShock: NonNullable<OptimizationRequest['customShock']>,
+  constraints: OperationalConstraints
 ) {
-  const activeShock = { ...request.customShock, enabled: true };
-  const preShockRun = runOptimizationWorkflow(dailyMetrics, annualPlan, constraints, {
-    cutoffDate: request.cutoffDate,
-    guardrailOverrides: request.guardrailOverrides,
-    customShock: null,
-  });
-
-  const shockedRun = runOptimizationWorkflow(dailyMetrics, annualPlan, constraints, {
-    cutoffDate: request.cutoffDate,
-    guardrailOverrides: request.guardrailOverrides,
-    customShock: activeShock,
-  });
-
   const preAnom = preShockRun.anomalies.find(
     (a) => a.channel === activeShock.channel && a.productTier === activeShock.productTier
   );
@@ -669,7 +700,7 @@ export function runShockImpactAnalysis(
 
   return {
     shock: activeShock,
-    cutoffDate: request.cutoffDate,
+    cutoffDate: shockedRun.cutoffDate,
     preShockCacInr: preAnom?.latestCac ?? 0,
     shockedCacInr: shockAnom?.latestCac ?? 0,
     hardCacCeilingInr:
@@ -690,5 +721,37 @@ export function runShockImpactAnalysis(
     channelShifts,
     shockedRun,
   };
+}
+
+/**
+ * Deterministic Shock Stress-Test Analyzer for the dedicated Shock Lab page.
+ * Compares pre-shock baseline vs unmitigated shock exposure vs autonomous War Room mitigation.
+ */
+export function runShockImpactAnalysis(
+  dailyMetrics: DailyMetricRow[],
+  annualPlan: AnnualPlanRow[],
+  constraints: OperationalConstraints,
+  request: {
+    cutoffDate: string;
+    guardrailOverrides?: OptimizationRequest['guardrailOverrides'];
+    customShock: NonNullable<OptimizationRequest['customShock']>;
+    agentDirectives?: OptimizationRequest['agentDirectives'];
+  }
+) {
+  const activeShock = { ...request.customShock, enabled: true };
+  const preShockRun = runOptimizationWorkflow(dailyMetrics, annualPlan, constraints, {
+    cutoffDate: request.cutoffDate,
+    guardrailOverrides: request.guardrailOverrides,
+    customShock: null,
+  });
+
+  const shockedRun = runOptimizationWorkflow(dailyMetrics, annualPlan, constraints, {
+    cutoffDate: request.cutoffDate,
+    guardrailOverrides: request.guardrailOverrides,
+    customShock: activeShock,
+    agentDirectives: request.agentDirectives,
+  });
+
+  return buildShockImpactSummary(preShockRun, shockedRun, activeShock, constraints);
 }
 

@@ -1,16 +1,21 @@
 import {
   ALL_CHANNELS,
   ALL_TIERS,
+  AgentChannelDirective,
+  AgentOptimizationDirectives,
+  AgentSegmentDirective,
   AnnualPlanRow,
   AnomalyFinding,
   Channel,
   DailyMetricRow,
+  DirectiveAction,
   GuardrailOverrides,
   MonthlyTrajectoryPoint,
   OperationalConstraints,
   ProductTier,
   ScenarioParams,
   SegmentAllocationRow,
+  SegmentEfficiencyMetric,
 } from './types.ts';
 import { monthLabel, segmentKey } from './dataLoader.ts';
 
@@ -19,10 +24,22 @@ interface SegmentCalibration {
   channel: Channel;
   productTier: ProductTier;
   effectiveRoas: number;
+  observed7dRoas: number;
+  observed14dRoas: number;
+  targetRoas: number;
+  planRelativeEfficiency: number;
   beta: number; // diminishing returns elasticity (0 < beta < 1)
   alpha: number; // calibrated scale parameter so alpha * b_ref^beta = b_ref * effectiveRoas
   recentCac: number;
+  targetCac: number;
+  hardCacCeiling: number;
+  hardRoasFloor: number;
+  hardCacBreached: boolean;
+  hardRoasBreached: boolean;
+  cacZScore: number;
+  excessCacRatio: number;
   priorityMultiplier: number;
+  objectiveMultiplier: number;
   anomalySeverity: 'critical' | 'warning' | 'nominal';
 }
 
@@ -59,8 +76,8 @@ const CHANNEL_ELASTICITY: Record<Channel, number> = {
 
 /**
  * Calibrates diminishing-returns response curves R_i(b) = alpha_i * b^beta_i
- * from recent trailing telemetry (last 14 days up to cutoffDate) blended with
- * annual baseline expectations and attribution conservatism for Walled Gardens.
+ * using responsive 7-day / 14-day empirical telemetry, plan-relative efficiency,
+ * attribution conservatism, and active anomaly / breach signals.
  */
 function calibrateSegments(
   dailyMetrics: DailyMetricRow[],
@@ -75,7 +92,7 @@ function calibrateSegments(
     anomalyMap.set(segmentKey(a.channel, a.productTier), a);
   }
 
-  // Group last 14 days up to cutoffDate
+  // Group telemetry up to cutoffDate
   const groupedRecent = new Map<string, DailyMetricRow[]>();
   for (const row of dailyMetrics) {
     if (row.date > cutoffDate) continue;
@@ -85,88 +102,226 @@ function calibrateSegments(
     else groupedRecent.set(key, [row]);
   }
 
-  // Average monthly planned budget per segment as calibration anchor
-  const planSums = new Map<string, { budget: number; targetRoas: number; count: number }>();
+  // Average monthly planned budget & target ROAS/CAC per segment
+  const planSums = new Map<
+    string,
+    { budget: number; targetRoas: number; targetCac: number; count: number }
+  >();
   for (const row of annualPlan) {
     const key = segmentKey(row.channel, row.product_tier);
-    const cur = planSums.get(key) ?? { budget: 0, targetRoas: 0, count: 0 };
+    const cur = planSums.get(key) ?? { budget: 0, targetRoas: 0, targetCac: 0, count: 0 };
     cur.budget += row.planned_budget_inr;
     cur.targetRoas += row.target_roas;
+    cur.targetCac += row.target_cac_inr;
     cur.count += 1;
     planSums.set(key, cur);
   }
 
   const prioritySet = new Set<ProductTier>(priorityTiers);
-  const calibrations = new Map<string, SegmentCalibration>();
+  const rawList: Omit<SegmentCalibration, 'objectiveMultiplier'>[] = [];
 
   for (const channel of ALL_CHANNELS) {
     const attrRule = constraints.attribution_rules[channel];
-    // Conservative discount for Walled Gardens / high view-through weight (Neuro-Symbolic governance)
     const attributionDiscount =
       attrRule.ecosystem === 'Walled_Garden'
-        ? 1 - attrRule.view_through_weight * 0.25 - 0.03
-        : 1 - attrRule.view_through_weight * 0.2;
+        ? 1 - attrRule.view_through_weight * 0.2 - 0.02
+        : 1 - attrRule.view_through_weight * 0.15;
 
     for (const productTier of ALL_TIERS) {
       const key = segmentKey(channel, productTier);
       const rows = (groupedRecent.get(key) ?? []).sort((a, b) => a.date.localeCompare(b.date));
+      const recent7 = rows.slice(-7);
       const recent14 = rows.slice(-14);
-      const recentSpend = recent14.reduce((s, r) => s + r.spend_inr, 0);
-      const recentRev = recent14.reduce((s, r) => s + r.revenue_inr, 0);
-      const recentConv = recent14.reduce((s, r) => s + r.conversions, 0);
 
-      const planInfo = planSums.get(key) ?? { budget: 1_500_000, targetRoas: 3.0, count: 1 };
+      const spend7 = recent7.reduce((s, r) => s + r.spend_inr, 0);
+      const rev7 = recent7.reduce((s, r) => s + r.revenue_inr, 0);
+      const conv7 = recent7.reduce((s, r) => s + r.conversions, 0);
+
+      const spend14 = recent14.reduce((s, r) => s + r.spend_inr, 0);
+      const rev14 = recent14.reduce((s, r) => s + r.revenue_inr, 0);
+
+      const planInfo = planSums.get(key) ?? {
+        budget: 1_500_000,
+        targetRoas: 3.0,
+        targetCac: 2000,
+        count: 1,
+      };
       const avgMonthlyPlan = planInfo.budget / Math.max(1, planInfo.count);
       const targetRoas = planInfo.targetRoas / Math.max(1, planInfo.count);
+      const targetCac = planInfo.targetCac / Math.max(1, planInfo.count);
 
-      const observedRoas = recentSpend > 0 ? recentRev / recentSpend : targetRoas;
-      const recentCac = recentConv > 0 ? recentSpend / recentConv : 0;
+      const observed7dRoas = spend7 > 0 ? rev7 / spend7 : targetRoas;
+      const observed14dRoas = spend14 > 0 ? rev14 / spend14 : targetRoas;
+      const recentCac = conv7 > 0 ? spend7 / conv7 : targetCac;
 
-      // Blend 75% recent empirical performance + 25% annual structural prior
       const anomaly = anomalyMap.get(key);
-      let effectiveRoas = (observedRoas * 0.75 + targetRoas * 0.25) * attributionDiscount;
+      const tierConstraint = constraints.product_tier_constraints[productTier];
+      const hardCacCeiling = anomaly?.hardCacCeiling ?? tierConstraint.max_cac_inr;
+      const hardRoasFloor = anomaly?.hardRoasFloor ?? tierConstraint.min_roas;
+      const hardCacBreached = anomaly?.hardCacBreached ?? recentCac > hardCacCeiling;
+      const hardRoasBreached = anomaly?.hardRoasBreached ?? observed7dRoas < hardRoasFloor;
+      const severity = anomaly?.severity ?? 'nominal';
 
-      // Penalize efficiency further if segment is actively in critical CAC/ROAS breach
-      if (anomaly?.severity === 'critical') {
-        effectiveRoas *= 0.86;
-      } else if (anomaly?.severity === 'warning') {
+      // Use responsive 7-day signal when under shock so sudden disruptions register immediately
+      const isStressed = severity !== 'nominal' || hardCacBreached || hardRoasBreached;
+      const responsiveObservedRoas = isStressed
+        ? observed7dRoas * 0.92 + targetRoas * 0.08
+        : observed14dRoas * 0.8 + targetRoas * 0.2;
+
+      let effectiveRoas = responsiveObservedRoas * attributionDiscount;
+      if (severity === 'critical' || (hardCacBreached && hardRoasBreached)) {
+        effectiveRoas *= 0.88;
+      } else if (severity === 'warning' || hardCacBreached || hardRoasBreached) {
         effectiveRoas *= 0.94;
       }
+      effectiveRoas = Math.max(0.5, effectiveRoas);
 
-      effectiveRoas = Math.max(0.6, effectiveRoas);
+      const planRelativeEfficiency = Math.max(
+        0.25,
+        Math.min(1.8, (isStressed ? observed7dRoas : observed14dRoas) / Math.max(0.5, targetRoas))
+      );
 
-      // Priority tier boost for What-If strategic focus (e.g., "prioritize Premium Loans")
+      const baselineRefCac = anomaly?.rollingMeanCac ?? targetCac;
+      const excessCacRatio =
+        recentCac > baselineRefCac ? Math.min(0.8, (recentCac - baselineRefCac) / recentCac) : 0;
+
       let priorityMultiplier = 1.0;
       if (prioritySet.has(productTier)) {
-        priorityMultiplier = 1.28;
-      } else if (productTier === 'Premium_Loans') {
-        priorityMultiplier = 1.03;
+        priorityMultiplier = 1.32;
       }
 
       const beta = CHANNEL_ELASTICITY[channel];
-      // Calibrate alpha so that at b = avgMonthlyPlan: alpha * b^beta = b * effectiveRoas
       const alpha = effectiveRoas * Math.pow(Math.max(1, avgMonthlyPlan), 1 - beta);
 
-      calibrations.set(key, {
+      rawList.push({
         key,
         channel,
         productTier,
         effectiveRoas,
+        observed7dRoas,
+        observed14dRoas,
+        targetRoas,
+        planRelativeEfficiency,
         beta,
         alpha,
         recentCac,
+        targetCac,
+        hardCacCeiling,
+        hardRoasFloor,
+        hardCacBreached,
+        hardRoasBreached,
+        cacZScore: anomaly?.cacZScore ?? 0,
+        excessCacRatio,
         priorityMultiplier,
-        anomalySeverity: anomaly?.severity ?? 'nominal',
+        anomalySeverity: severity,
       });
     }
+  }
+
+  // Portfolio mean ROAS used for balanced cross-tier marginal yield tie-breaking
+  const meanEffectiveRoas =
+    rawList.reduce((s, c) => s + c.effectiveRoas, 0) / Math.max(1, rawList.length);
+
+  const calibrations = new Map<string, SegmentCalibration>();
+  for (const item of rawList) {
+    // Plan-relative efficiency drives rebalancing direction; marginal ROAS lifts total FY revenue
+    const relMomentum = Math.pow(item.planRelativeEfficiency, 1.4);
+    const yieldTieBreaker = Math.pow(
+      item.effectiveRoas / Math.max(0.5, meanEffectiveRoas),
+      0.45
+    );
+    const riskPenalty =
+      item.anomalySeverity === 'critical'
+        ? 0.45
+        : item.anomalySeverity === 'warning'
+          ? 0.78
+          : 1.0;
+
+    const objectiveMultiplier = item.priorityMultiplier * relMomentum * yieldTieBreaker * riskPenalty;
+
+    calibrations.set(item.key, {
+      ...item,
+      objectiveMultiplier,
+    });
   }
 
   return calibrations;
 }
 
 /**
- * Computes deterministic diminishing-returns revenue R(b) = alpha * b^beta
- * normalized smoothly around segment plan spend.
+ * Public diagnostic helper exposed via MCP tool `evaluate_segment_efficiency`
+ * so the LLM agent can inspect plan-relative efficiency, breach status, and marginal yield
+ * across all 12 channel x product segments before issuing rebalancing directives.
+ */
+export function evaluateSegmentEfficiencies(
+  dailyMetrics: DailyMetricRow[],
+  annualPlan: AnnualPlanRow[],
+  anomalies: AnomalyFinding[],
+  constraints: OperationalConstraints,
+  cutoffDate: string
+): SegmentEfficiencyMetric[] {
+  const cutoffMonth = cutoffDate.slice(0, 7);
+  const calibrations = calibrateSegments(
+    dailyMetrics,
+    annualPlan,
+    anomalies,
+    constraints,
+    cutoffDate,
+    []
+  );
+
+  const remainingBySeg = new Map<string, number>();
+  for (const row of annualPlan) {
+    if (row.month > cutoffMonth) {
+      const k = segmentKey(row.channel, row.product_tier);
+      remainingBySeg.set(k, (remainingBySeg.get(k) ?? 0) + row.planned_budget_inr);
+    }
+  }
+
+  const metrics: SegmentEfficiencyMetric[] = [];
+  for (const cal of calibrations.values()) {
+    let recommendedAction: DirectiveAction = 'auto';
+    let recommendationReason = 'Tracking near plan target; eligible for marginal optimization.';
+
+    if (cal.anomalySeverity === 'critical' || cal.hardCacBreached || cal.hardRoasBreached) {
+      recommendedAction = 'trim';
+      recommendationReason = `Critical/hard breach: 7d CAC ₹${Math.round(cal.recentCac)} (cap ₹${cal.hardCacCeiling}), 7d ROAS ${cal.observed7dRoas.toFixed(2)}x (floor ${cal.hardRoasFloor.toFixed(1)}x), ${(cal.planRelativeEfficiency * 100).toFixed(0)}% of plan efficiency.`;
+    } else if (cal.anomalySeverity === 'warning' || cal.planRelativeEfficiency < 0.9) {
+      recommendedAction = 'trim';
+      recommendationReason = `Underperforming plan at ${(cal.planRelativeEfficiency * 100).toFixed(0)}% efficiency (7d ROAS ${cal.observed7dRoas.toFixed(2)}x vs ${cal.targetRoas.toFixed(2)}x target).`;
+    } else if (cal.planRelativeEfficiency >= 1.02 && cal.effectiveRoas >= 3.0) {
+      recommendedAction = 'boost';
+      recommendationReason = `Healthy outperformer at ${(cal.planRelativeEfficiency * 100).toFixed(0)}% of plan ROAS (${cal.observed14dRoas.toFixed(2)}x) with no breaches.`;
+    }
+
+    metrics.push({
+      key: cal.key,
+      channel: cal.channel,
+      productTier: cal.productTier,
+      plannedRemainingInr: Math.round(remainingBySeg.get(cal.key) ?? 0),
+      targetRoas: Number(cal.targetRoas.toFixed(2)),
+      observed7dRoas: Number(cal.observed7dRoas.toFixed(2)),
+      observed14dRoas: Number(cal.observed14dRoas.toFixed(2)),
+      effectiveRoas: Number(cal.effectiveRoas.toFixed(2)),
+      planRelativeEfficiency: Number(cal.planRelativeEfficiency.toFixed(3)),
+      recent7dCacInr: Math.round(cal.recentCac),
+      targetCacInr: Math.round(cal.targetCac),
+      hardCacCeilingInr: cal.hardCacCeiling,
+      hardRoasFloor: cal.hardRoasFloor,
+      anomalySeverity: cal.anomalySeverity,
+      cacZScore: cal.cacZScore,
+      recommendedAction,
+      recommendationReason,
+    });
+  }
+
+  // Sort most stressed / lowest plan-relative efficiency first so LLM sees problems immediately
+  metrics.sort((a, b) => a.planRelativeEfficiency - b.planRelativeEfficiency);
+  return metrics;
+}
+
+/**
+ * Computes deterministic diminishing-returns revenue R(b) = alpha * b^beta.
  */
 function projectedRevenue(cal: SegmentCalibration, budgetInr: number): number {
   if (budgetInr <= 0) return 0;
@@ -174,19 +329,48 @@ function projectedRevenue(cal: SegmentCalibration, budgetInr: number): number {
 }
 
 /**
- * Marginal objective derivative d/db [priorityMultiplier * alpha * b^beta].
+ * Marginal objective derivative used by the risk-gated KKT water-filling solver:
+ * d/db [objectiveMultiplier * b^beta] = objectiveMultiplier * beta * b^(beta - 1)
+ * normalized around planned budget scale so small & large segments compete fairly on efficiency.
  */
-function marginalValue(cal: SegmentCalibration, budgetInr: number): number {
-  const safeB = Math.max(1, budgetInr);
-  return cal.priorityMultiplier * cal.alpha * cal.beta * Math.pow(safeB, cal.beta - 1);
+function marginalObjectiveValue(
+  cal: SegmentCalibration,
+  plannedBudgetInr: number,
+  budgetInr: number,
+  boostFactor = 1.0
+): number {
+  const ratio = Math.max(0.05, budgetInr / Math.max(1, plannedBudgetInr));
+  return boostFactor * cal.objectiveMultiplier * cal.beta * Math.pow(ratio, cal.beta - 1);
 }
 
 /**
- * Projects a vector of 12 segment budgets onto:
- *   1. Segment box bounds [lo_i, hi_i]
- *   2. Exact total monthly budget sum = targetTotal
- *   3. Channel-level floor (>= minChannelFloorPct * targetTotal) and ceiling (<= maxChannelShare_c * targetTotal)
- * Uses exact water-filling (bisection on Lagrangian multiplier lambda) for concave maximization.
+ * Resolves effective directive for a segment by merging scenario directives + LLM agent directives.
+ * Segment-level directive takes precedence over channel-level directive.
+ */
+function resolveEffectiveDirective(
+  key: string,
+  channel: Channel,
+  agentDirectives?: AgentOptimizationDirectives | null,
+  scenarioParams?: ScenarioParams | null
+): AgentSegmentDirective | AgentChannelDirective | null {
+  const segDir =
+    scenarioParams?.segmentDirectives?.[key] ?? agentDirectives?.segmentActions?.[key];
+  if (segDir && segDir.action !== 'auto') return segDir;
+
+  const chDir =
+    scenarioParams?.channelDirectives?.[channel] ?? agentDirectives?.channelActions?.[channel];
+  if (chDir && chDir.action !== 'auto') return chDir;
+
+  return null;
+}
+
+/**
+ * Risk-Gated, Directive-Aware Convex Rebalancing Solver for a single fiscal month.
+ * Guarantees:
+ *   1. Critically shocked or ceiling-breaching segments are MANDATORILY trimmed (never boosted).
+ *   2. Explicit LLM/Executive channel or segment trim/boost/freeze directives are strictly honored within guardrails.
+ *   3. Sibling tiers of a critically shocked channel face a contagion upside cap so capital rebalances OUT of struggling channels.
+ *   4. Exact monthly budget conservation + 10% channel floor + 45% (or custom) channel concentration ceiling.
  */
 function solveMonthlyConvexAllocation(
   monthRows: AnnualPlanRow[],
@@ -195,61 +379,145 @@ function solveMonthlyConvexAllocation(
   maxShiftPct: number,
   lockedChannels: Set<Channel>,
   channelMinFloorPct: number,
-  channelMaxCaps: Record<Channel, number>
+  channelMaxCaps: Record<Channel, number>,
+  agentDirectives?: AgentOptimizationDirectives | null,
+  scenarioParams?: ScenarioParams | null
 ): { allocations: Map<string, number>; relaxedNote: string | null } {
-  // Step 1: Compute per-segment box bounds [lo, hi]
+  // Detect channels experiencing a critical shock so sibling tiers don't soak up the channel's own cuts
+  const criticallyShockedChannels = new Set<Channel>();
+  for (const row of monthRows) {
+    const cal = calibrations.get(segmentKey(row.channel, row.product_tier));
+    if (
+      cal &&
+      (cal.anomalySeverity === 'critical' || (cal.hardCacBreached && cal.hardRoasBreached))
+    ) {
+      criticallyShockedChannels.add(row.channel);
+    }
+  }
+
+  // Step 1: Compute risk-gated and directive-aware box bounds [lo, hi]
   const items = monthRows.map((row) => {
     const key = segmentKey(row.channel, row.product_tier);
     const cal = calibrations.get(key)!;
-    const isLocked = lockedChannels.has(row.channel);
-    const lo = isLocked ? row.planned_budget_inr : row.planned_budget_inr * Math.max(0.05, 1 - maxShiftPct);
-    const hi = isLocked ? row.planned_budget_inr : row.planned_budget_inr * (1 + maxShiftPct);
-    return { row, key, cal, isLocked, lo, hi };
+    const directive = resolveEffectiveDirective(key, row.channel, agentDirectives, scenarioParams);
+    const isLocked = lockedChannels.has(row.channel) || directive?.action === 'freeze';
+
+    let lo = isLocked
+      ? row.planned_budget_inr
+      : row.planned_budget_inr * Math.max(0.05, 1 - maxShiftPct);
+    let hi = isLocked ? row.planned_budget_inr : row.planned_budget_inr * (1 + maxShiftPct);
+    let boostFactor = 1.0;
+
+    if (!isLocked) {
+      const isCriticalBreach =
+        cal.anomalySeverity === 'critical' || cal.hardCacBreached || cal.hardRoasBreached;
+      const isWarning = cal.anomalySeverity === 'warning';
+
+      if (isCriticalBreach) {
+        // Hard Risk Gate: critically shocked / ceiling-breaching segments MUST be cut
+        const requestedTrim =
+          directive?.action === 'trim' && directive.targetShiftPct
+            ? Math.min(maxShiftPct, Math.max(0.05, directive.targetShiftPct))
+            : Math.min(
+                maxShiftPct,
+                Math.max(maxShiftPct * 0.78, Math.min(maxShiftPct, cal.excessCacRatio * 1.15))
+              );
+        hi = row.planned_budget_inr * Math.max(0.05, 1 - requestedTrim);
+        lo = row.planned_budget_inr * Math.max(0.05, 1 - maxShiftPct);
+        boostFactor = 0.25;
+      } else if (directive?.action === 'trim') {
+        // Explicit agent or user trim directive (e.g., "Affiliate channel is underperforming")
+        const cutPct = Math.min(
+          maxShiftPct,
+          Math.max(0.05, directive.targetShiftPct ?? maxShiftPct * 0.85)
+        );
+        hi = row.planned_budget_inr * Math.max(0.05, 1 - cutPct);
+        lo = row.planned_budget_inr * Math.max(0.05, 1 - maxShiftPct);
+        boostFactor = 0.35;
+      } else if (isWarning) {
+        // Warning state: cap strictly below baseline
+        const warnCut = Math.min(maxShiftPct * 0.4, 0.08);
+        hi = row.planned_budget_inr * (1 - warnCut);
+        boostFactor = 0.6;
+      } else if (directive?.action === 'boost') {
+        // Explicit healthy recipient boost requested by LLM agent or user
+        const desiredBoost = Math.min(
+          maxShiftPct,
+          Math.max(0.05, directive.targetShiftPct ?? maxShiftPct * 0.75)
+        );
+        lo = Math.min(hi, row.planned_budget_inr * (1 + desiredBoost * 0.25));
+        boostFactor = 1.65;
+      } else if (criticallyShockedChannels.has(row.channel)) {
+        // Contagion discipline: cap sibling tiers inside a shocked channel at +2% max
+        // so freed capital rebalances OUT of the struggling channel into healthy channels
+        hi = row.planned_budget_inr * (1 + Math.min(0.02, maxShiftPct * 0.1));
+        boostFactor = 0.85;
+      }
+    }
+
+    if (lo > hi) lo = hi;
+    return { row, key, cal, isLocked, lo, hi, boostFactor };
   });
 
   let relaxedNote: string | null = null;
 
-  // Ensure box bounds are feasible for targetTotal (e.g. if user injected a large What-If delta)
+  // Ensure box bounds are feasible for targetTotal
   const sumLo = items.reduce((s, it) => s + it.lo, 0);
   const sumHi = items.reduce((s, it) => s + it.hi, 0);
 
   if (targetTotal > sumHi + 1) {
     const deficit = targetTotal - sumHi;
-    const unlocked = items.filter((it) => !it.isLocked);
-    const pool = unlocked.length > 0 ? unlocked : items;
+    // Prefer relaxing upper bounds on healthy unlocked segments first
+    const healthyUnlocked = items.filter(
+      (it) => !it.isLocked && it.cal.anomalySeverity === 'nominal' && !it.cal.hardCacBreached
+    );
+    const pool =
+      healthyUnlocked.length > 0
+        ? healthyUnlocked
+        : items.filter((it) => !it.isLocked).length > 0
+          ? items.filter((it) => !it.isLocked)
+          : items;
     const poolSum = pool.reduce((s, it) => s + it.row.planned_budget_inr, 0);
     for (const it of pool) {
       it.hi += deficit * (it.row.planned_budget_inr / Math.max(1, poolSum)) * 1.35;
     }
-    relaxedNote = `Relaxed upper shift cap on unlocked channels to absorb +₹${Math.round(deficit).toLocaleString('en-IN')} incremental capital.`;
+    relaxedNote = `Relaxed upper shift cap on healthy unlocked segments to absorb +₹${Math.round(deficit).toLocaleString('en-IN')} capital while protecting breached ceilings.`;
   } else if (targetTotal < sumLo - 1) {
     const excess = sumLo - targetTotal;
     const unlocked = items.filter((it) => !it.isLocked);
     const pool = unlocked.length > 0 ? unlocked : items;
     const poolSum = pool.reduce((s, it) => s + it.row.planned_budget_inr, 0);
     for (const it of pool) {
-      it.lo = Math.max(10_000, it.lo - excess * (it.row.planned_budget_inr / Math.max(1, poolSum)) * 1.35);
+      it.lo = Math.max(
+        10_000,
+        it.lo - excess * (it.row.planned_budget_inr / Math.max(1, poolSum)) * 1.35
+      );
     }
     relaxedNote = `Relaxed lower shift floor on unlocked channels to accommodate budget reduction.`;
   }
 
-  // Step 2: Water-filling KKT solver for unconstrained-by-channel concave maximization
-  // At optimum, for every interior segment: priority * alpha * beta * b^(beta - 1) = lambda
-  // => b(lambda) = clamp( (lambda / (priority * alpha * beta))^(1 / (beta - 1)), lo, hi )
+  // Step 2: Water-filling KKT solver on risk-gated box bounds
+  // At interior optimum: boostFactor * objectiveMultiplier * beta * (b / planned)^(beta - 1) = lambda
+  const evalBudgetForLambda = (
+    it: (typeof items)[number],
+    lambda: number
+  ): number => {
+    const coeff = Math.max(1e-9, it.boostFactor * it.cal.objectiveMultiplier * it.cal.beta);
+    const ratio = Math.pow(lambda / coeff, 1 / (it.cal.beta - 1));
+    const raw = it.row.planned_budget_inr * ratio;
+    return Math.min(it.hi, Math.max(it.lo, raw));
+  };
+
   const evalSum = (lambda: number): number => {
     let total = 0;
     for (const it of items) {
-      const denom = Math.max(1e-9, it.cal.priorityMultiplier * it.cal.alpha * it.cal.beta);
-      const raw = Math.pow(lambda / denom, 1 / (it.cal.beta - 1));
-      const clamped = Math.min(it.hi, Math.max(it.lo, raw));
-      total += clamped;
+      total += evalBudgetForLambda(it, lambda);
     }
     return total;
   };
 
   let loLambda = 1e-6;
   let hiLambda = 1e4;
-  // Bracket root cleanly
   while (evalSum(loLambda) < targetTotal && loLambda > 1e-12) loLambda *= 0.1;
   while (evalSum(hiLambda) > targetTotal && hiLambda < 1e9) hiLambda *= 10;
 
@@ -265,13 +533,10 @@ function solveMonthlyConvexAllocation(
 
   const allocMap = new Map<string, number>();
   for (const it of items) {
-    const denom = Math.max(1e-9, it.cal.priorityMultiplier * it.cal.alpha * it.cal.beta);
-    const raw = Math.pow(optLambda / denom, 1 / (it.cal.beta - 1));
-    allocMap.set(it.key, Math.min(it.hi, Math.max(it.lo, raw)));
+    allocMap.set(it.key, evalBudgetForLambda(it, optLambda));
   }
 
   // Step 3: Enforce Channel-level floor (10%) and concentration ceiling (45% or custom cap)
-  // via iterative feasible redistribution preserving total budget and segment bounds.
   for (let pass = 0; pass < 12; pass++) {
     let adjusted = false;
 
@@ -283,7 +548,6 @@ function solveMonthlyConvexAllocation(
 
       if (currentChannelSum > maxAllowed + 1 && !lockedChannels.has(channel)) {
         const overflow = currentChannelSum - maxAllowed;
-        // Trim proportionally within this channel
         const reducible = channelItems.reduce(
           (s, it) => s + Math.max(0, (allocMap.get(it.key) ?? 0) - it.lo),
           0
@@ -295,10 +559,23 @@ function solveMonthlyConvexAllocation(
             const room = Math.max(0, cur - it.lo);
             allocMap.set(it.key, cur - actualTrim * (room / Math.max(1, reducible)));
           }
-          // Redistribute actualTrim to other channels with headroom sorted by marginal value
           const candidates = items
-            .filter((it) => it.row.channel !== channel && !lockedChannels.has(it.row.channel))
-            .sort((a, b) => marginalValue(b.cal, allocMap.get(b.key) ?? 1) - marginalValue(a.cal, allocMap.get(a.key) ?? 1));
+            .filter((it) => it.row.channel !== channel && !it.isLocked)
+            .sort(
+              (a, b) =>
+                marginalObjectiveValue(
+                  b.cal,
+                  b.row.planned_budget_inr,
+                  allocMap.get(b.key) ?? 1,
+                  b.boostFactor
+                ) -
+                marginalObjectiveValue(
+                  a.cal,
+                  a.row.planned_budget_inr,
+                  allocMap.get(a.key) ?? 1,
+                  a.boostFactor
+                )
+            );
 
           let remaining = actualTrim;
           for (const cand of candidates) {
@@ -329,10 +606,23 @@ function solveMonthlyConvexAllocation(
             const room = Math.max(0, it.hi - cur);
             allocMap.set(it.key, cur + actualAdd * (room / Math.max(1, addable)));
           }
-          // Fund from other channels with lowest marginal value above floor
           const donors = items
-            .filter((it) => it.row.channel !== channel && !lockedChannels.has(it.row.channel))
-            .sort((a, b) => marginalValue(a.cal, allocMap.get(a.key) ?? 1) - marginalValue(b.cal, allocMap.get(b.key) ?? 1));
+            .filter((it) => it.row.channel !== channel && !it.isLocked)
+            .sort(
+              (a, b) =>
+                marginalObjectiveValue(
+                  a.cal,
+                  a.row.planned_budget_inr,
+                  allocMap.get(a.key) ?? 1,
+                  a.boostFactor
+                ) -
+                marginalObjectiveValue(
+                  b.cal,
+                  b.row.planned_budget_inr,
+                  allocMap.get(b.key) ?? 1,
+                  b.boostFactor
+                )
+            );
 
           let remaining = actualAdd;
           for (const donor of donors) {
@@ -356,14 +646,18 @@ function solveMonthlyConvexAllocation(
     if (!adjusted) break;
   }
 
-  // Step 4: Final conservation polish so sum matches targetTotal to < ₹0.01
+  // Step 4: Final exact conservation polish respecting [lo, hi] where possible
   const currentSum = items.reduce((s, it) => s + (allocMap.get(it.key) ?? 0), 0);
   const residual = targetTotal - currentSum;
   if (Math.abs(residual) > 0.01) {
     const unlocked = items.filter((it) => !it.isLocked);
-    const targetPool = unlocked.length > 0 ? unlocked : items;
-    const poolSum = targetPool.reduce((s, it) => s + (allocMap.get(it.key) ?? 0), 0);
-    for (const it of targetPool) {
+    const targetPool =
+      residual > 0
+        ? unlocked.filter((it) => it.cal.anomalySeverity === 'nominal' && !it.cal.hardCacBreached)
+        : unlocked;
+    const pool = targetPool.length > 0 ? targetPool : unlocked.length > 0 ? unlocked : items;
+    const poolSum = pool.reduce((s, it) => s + (allocMap.get(it.key) ?? 0), 0);
+    for (const it of pool) {
       const cur = allocMap.get(it.key) ?? 0;
       allocMap.set(it.key, Math.max(0, cur + residual * (cur / Math.max(1, poolSum))));
     }
@@ -373,7 +667,8 @@ function solveMonthlyConvexAllocation(
 }
 
 /**
- * Deterministic constrained budget optimizer across all remaining fiscal months.
+ * Deterministic risk-gated constrained budget optimizer across all remaining fiscal months.
+ * Invoked by the MCP `run_constrained_rebalance` and `simulate_executive_scenario` tools.
  */
 export function optimizeBudgetAllocation(
   dailyMetrics: DailyMetricRow[],
@@ -382,7 +677,8 @@ export function optimizeBudgetAllocation(
   constraints: OperationalConstraints,
   cutoffDate: string,
   overrides?: GuardrailOverrides,
-  scenarioParams?: ScenarioParams | null
+  scenarioParams?: ScenarioParams | null,
+  agentDirectives?: AgentOptimizationDirectives | null
 ): OptimizerOutput {
   const cutoffMonth = cutoffDate.slice(0, 7);
   const allMonths = Array.from(new Set(annualPlan.map((r) => r.month))).sort();
@@ -398,12 +694,18 @@ export function optimizeBudgetAllocation(
   const channelMinFloorPct = constraints.risk_guardrails.min_channel_spend_floor_pct;
   const defaultMaxConcentration = constraints.risk_guardrails.max_single_channel_concentration_pct;
   const channelMaxCaps: Record<Channel, number> = {
-    Paid_Search: Math.min(defaultMaxConcentration, scenarioParams?.channelMaxShareCaps?.Paid_Search ?? defaultMaxConcentration),
+    Paid_Search: Math.min(
+      defaultMaxConcentration,
+      scenarioParams?.channelMaxShareCaps?.Paid_Search ?? defaultMaxConcentration
+    ),
     Programmatic_Display: Math.min(
       defaultMaxConcentration,
       scenarioParams?.channelMaxShareCaps?.Programmatic_Display ?? defaultMaxConcentration
     ),
-    Paid_Social: Math.min(defaultMaxConcentration, scenarioParams?.channelMaxShareCaps?.Paid_Social ?? defaultMaxConcentration),
+    Paid_Social: Math.min(
+      defaultMaxConcentration,
+      scenarioParams?.channelMaxShareCaps?.Paid_Social ?? defaultMaxConcentration
+    ),
     Affiliate_Partners: Math.min(
       defaultMaxConcentration,
       scenarioParams?.channelMaxShareCaps?.Affiliate_Partners ?? defaultMaxConcentration
@@ -420,7 +722,7 @@ export function optimizeBudgetAllocation(
     priorityTiers
   );
 
-  // Determine how any What-If budget delta is distributed across target remaining months
+  // Distribute any What-If budget delta across target remaining months
   const scenarioDeltaInr = scenarioParams?.budgetDeltaInr ?? 0;
   const requestedTargetMonths = (scenarioParams?.targetMonths ?? []).filter((m) =>
     remainingMonths.includes(m)
@@ -457,7 +759,9 @@ export function optimizeBudgetAllocation(
       maxShiftPct,
       lockedChannels,
       channelMinFloorPct,
-      channelMaxCaps
+      channelMaxCaps,
+      agentDirectives,
+      scenarioParams
     );
 
     if (relaxedNote && !relaxedConstraintsNote) {
@@ -512,6 +816,13 @@ export function optimizeBudgetAllocation(
       const deltaInr = remainingOptimizedInr - remainingBaselineInr;
       const deltaPct = remainingBaselineInr > 0 ? deltaInr / remainingBaselineInr : 0;
 
+      const effectiveDirective = resolveEffectiveDirective(
+        key,
+        channel,
+        agentDirectives,
+        scenarioParams
+      );
+
       segmentRows.push({
         key,
         channel,
@@ -536,7 +847,7 @@ export function optimizeBudgetAllocation(
         recentCacInr: Math.round(cal.recentCac),
         targetCacInr: samplePlan.target_cac_inr,
         anomalySeverity: cal.anomalySeverity,
-        isLocked: lockedChannels.has(channel),
+        isLocked: lockedChannels.has(channel) || effectiveDirective?.action === 'freeze',
       });
     }
   }
@@ -561,7 +872,9 @@ export function optimizeBudgetAllocation(
         baselineSpendInr: Math.round(baselineSpend),
         optimizedSpendInr: Math.round(actualSpend),
         actualRevenueInr: Math.round(actualRev),
-        baselineRevenueInr: Math.round(monthPlanRows.reduce((s, p) => s + p.expected_revenue_inr, 0)),
+        baselineRevenueInr: Math.round(
+          monthPlanRows.reduce((s, p) => s + p.expected_revenue_inr, 0)
+        ),
         optimizedRevenueInr: Math.round(actualRev),
       };
     }

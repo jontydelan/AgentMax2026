@@ -465,8 +465,21 @@ export function ShockLabView({
                 </ResponsiveContainer>
               </div>
 
-              {/* Executive Synthesis + Escalate to War Room CTA */}
+              {/* Executive Synthesis + MCP Tool Chain Attribution + Escalate CTA */}
               <div className="mt-auto p-4 border-t border-slate-800 bg-[#0F172A]/60 space-y-3">
+                {shockImpact.shockedRun.mcpSession && (
+                  <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] font-mono text-slate-400">
+                    <span className="text-teal-400 font-semibold">
+                      {shockImpact.shockedRun.mcpSession.orchestrationMode === 'llm_tool_calling'
+                        ? `LLM Agent (${shockImpact.shockedRun.mcpSession.orchestratorModel})`
+                        : 'MCP Deterministic Supervisor'}
+                    </span>
+                    <span>
+                      {shockImpact.shockedRun.mcpSession.toolCallCount} MCP calls ·{' '}
+                      {shockImpact.shockedRun.mcpSession.totalDurationMs}ms
+                    </span>
+                  </div>
+                )}
                 <p className="text-xs text-slate-300 leading-relaxed">
                   {shockImpact.shockedRun.executiveNarrative}
                 </p>

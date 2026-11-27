@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { AlertCircle, ArrowRight, CheckCircle2 } from 'lucide-react';
 import {
   Channel,
@@ -57,6 +57,7 @@ export default function App() {
   const [scenarios, setScenarios] = useState<ScenarioResult[]>([]);
   const [selectedScenarioId, setSelectedScenarioId] = useState<string | null>(null);
   const [chatHistory, setChatHistory] = useState<ChatTurn[]>([]);
+  const chatSessionIdRef = useRef<string>(`SES_${Date.now().toString(36).toUpperCase()}`);
   const [committedRunIds, setCommittedRunIds] = useState<Set<string>>(new Set());
   const [promotedScenarioId, setPromotedScenarioId] = useState<string | null>(null);
 
@@ -310,6 +311,10 @@ export default function App() {
     setErrorMessage(null);
 
     try {
+      const recentHistory = chatHistory.slice(-6).map((t) => ({
+        role: t.role,
+        text: t.text,
+      }));
       const res = await fetch('/api/agent/simulate', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -322,6 +327,8 @@ export default function App() {
             lockedChannels,
           },
           customShock: activeWarRoomShock.enabled ? activeWarRoomShock : null,
+          sessionId: chatSessionIdRef.current,
+          history: recentHistory,
         }),
       });
       if (!res.ok) {
@@ -337,7 +344,13 @@ export default function App() {
           id: data.scenarioId,
           role: 'assistant',
           text: data.assistantReply,
-          meta: `${data.params.scenarioName} · Parsed via ${data.params.parsedBy === 'groq' ? 'Groq' : 'Deterministic'} · Math Verified`,
+          meta: `${data.params.scenarioName} · ${
+            data.mcpSession?.orchestrationMode === 'llm_tool_calling'
+              ? `LangChain + Groq (${data.mcpSession.orchestratorModel})`
+              : data.mcpSession?.orchestratorModel || 'Python LangChain'
+          } · ${data.mcpSession?.toolCallCount ?? 1} Tool${
+            (data.mcpSession?.toolCallCount ?? 1) === 1 ? '' : 's'
+          } Verified`,
         },
       ]);
     } catch (err) {

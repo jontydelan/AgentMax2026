@@ -1,5 +1,13 @@
 import { useState } from 'react';
-import { ChevronDown, ChevronRight, CheckCircle2, AlertTriangle, XCircle } from 'lucide-react';
+import {
+  ChevronDown,
+  ChevronRight,
+  CheckCircle2,
+  AlertTriangle,
+  XCircle,
+  Cpu,
+  Terminal,
+} from 'lucide-react';
 import {
   CommittedPlanRecord,
   OptimizationResult,
@@ -18,9 +26,181 @@ export function AuditTraceView({
   onGoToCommand,
 }: AuditTraceViewProps) {
   const [expandedStep, setExpandedStep] = useState<number | null>(2);
+  const [expandedMcpCallId, setExpandedMcpCallId] = useState<string | null>(
+    optimization.mcpSession?.toolCalls[0]?.callId ?? null
+  );
+
+  const mcpSession = optimization.mcpSession;
 
   return (
     <div className="space-y-5">
+      {/* Section 0: Live Model Context Protocol (MCP) Agent & Tool Execution */}
+      {mcpSession && (
+        <section
+          aria-label="MCP Agent Tool-Calling Session"
+          className="bg-[#111827] border border-slate-800 rounded-lg overflow-hidden"
+        >
+          <div className="px-4 py-3.5 border-b border-slate-800 flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2.5">
+              <Cpu className="w-4 h-4 text-teal-400 shrink-0" />
+              <div>
+                <h2 className="text-sm font-semibold text-slate-100">
+                  Python + LangChain Agentic Computation Layer
+                </h2>
+                <p className="text-xs text-slate-400 mt-0.5">
+                  Service <span className="font-mono text-slate-200">{mcpSession.serverName}</span> ·{' '}
+                  <span className="font-mono text-slate-300">{mcpSession.protocolVersion}</span> ·{' '}
+                  Orchestrator:{' '}
+                  <span className="font-mono text-teal-300">{mcpSession.orchestratorModel}</span>
+                </p>
+              </div>
+            </div>
+            <div className="flex items-center gap-3 font-mono tabular-nums text-xs">
+              <span
+                className={
+                  mcpSession.orchestrationMode === 'llm_tool_calling'
+                    ? 'text-teal-400 font-semibold'
+                    : 'text-amber-400 font-semibold'
+                }
+              >
+                {mcpSession.orchestrationMode === 'llm_tool_calling'
+                  ? 'Live LLM Tool-Calling'
+                  : 'LangChain Deterministic'}
+              </span>
+              <span className="text-slate-600">|</span>
+              <span className="text-slate-300">{mcpSession.toolCallCount} calls</span>
+              <span className="text-slate-500">{mcpSession.totalDurationMs}ms</span>
+            </div>
+          </div>
+
+          {/* Registered Agent Tools Catalog */}
+          <div className="px-4 py-2.5 bg-[#0F172A]/70 border-b border-slate-800 flex flex-wrap items-center gap-2 text-[11px]">
+            <span className="font-semibold uppercase tracking-wider text-slate-500 mr-1">
+              Agent Tools ({mcpSession.availableTools.length}):
+            </span>
+            {mcpSession.availableTools.map((t) => {
+              const wasCalled = mcpSession.toolCalls.some((c) => c.toolName === t.name);
+              return (
+                <span
+                  key={t.name}
+                  title={t.description}
+                  className={`font-mono px-2 py-0.5 rounded border ${
+                    wasCalled
+                      ? 'bg-teal-950/50 border-teal-800/80 text-teal-300'
+                      : 'bg-[#0B1120] border-slate-800 text-slate-500'
+                  }`}
+                >
+                  {t.name}
+                </span>
+              );
+            })}
+          </div>
+
+          {/* Live MCP Tool Invocations */}
+          <div className="divide-y divide-slate-800/70">
+            {mcpSession.toolCalls.map((call) => {
+              const isOpen = expandedMcpCallId === call.callId;
+              return (
+                <div key={call.callId}>
+                  <button
+                    type="button"
+                    onClick={() => setExpandedMcpCallId(isOpen ? null : call.callId)}
+                    className="w-full px-4 py-2.5 flex items-center justify-between gap-4 text-left hover:bg-slate-800/40 transition-colors cursor-pointer"
+                  >
+                    <div className="flex items-center gap-3 min-w-0">
+                      {isOpen ? (
+                        <ChevronDown className="w-3.5 h-3.5 text-slate-400 shrink-0" />
+                      ) : (
+                        <ChevronRight className="w-3.5 h-3.5 text-slate-400 shrink-0" />
+                      )}
+                      <span className="font-mono text-xs text-slate-500 w-5">
+                        #{call.step}
+                      </span>
+                      <Terminal className="w-3.5 h-3.5 text-teal-400 shrink-0" />
+                      <div className="min-w-0">
+                        <div className="text-xs font-mono font-semibold text-slate-100 truncate">
+                          {call.toolName}()
+                        </div>
+                        <div className="text-[11px] text-slate-400 truncate">
+                          {Object.entries(call.resultSummary)
+                            .slice(0, 3)
+                            .map(([k, v]) => `${k}: ${String(v)}`)
+                            .join(' · ')}
+                        </div>
+                      </div>
+                    </div>
+                    <div className="flex items-center gap-3 shrink-0 font-mono tabular-nums text-[11px]">
+                      <span
+                        className={
+                          call.initiatedBy === 'llm_agent'
+                            ? 'text-teal-300 font-medium'
+                            : 'text-slate-400'
+                        }
+                      >
+                        {call.initiatedBy === 'llm_agent' ? 'LangChain LLM' : 'LangChain Supervisor'}
+                      </span>
+                      <span className="text-slate-500">{call.durationMs}ms</span>
+                      <span
+                        className={
+                          call.status === 'error'
+                            ? 'text-red-400 font-semibold'
+                            : call.status === 'warning'
+                              ? 'text-amber-400 font-semibold'
+                              : 'text-emerald-400 font-semibold'
+                        }
+                      >
+                        {call.status.toUpperCase()}
+                      </span>
+                    </div>
+                  </button>
+
+                  {isOpen && (
+                    <div className="px-11 pb-4 pt-2 space-y-3 bg-[#0F172A]/60 border-t border-slate-800/80">
+                      {call.agentReasoning && (
+                        <div className="text-xs text-slate-300 bg-[#0B1120] border border-slate-800 rounded-md px-3 py-2">
+                          <span className="text-[10px] font-semibold uppercase tracking-wider text-teal-400 mr-2">
+                            Agent Reasoning:
+                          </span>
+                          {call.agentReasoning}
+                        </div>
+                      )}
+                      <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                        <div>
+                          <div className="text-[11px] font-semibold uppercase tracking-wider text-slate-400 mb-1.5">
+                            Tool Input Payload
+                          </div>
+                          <pre className="bg-[#0B1120] border border-slate-800 rounded-md p-2.5 text-[11px] font-mono text-slate-300 overflow-x-auto max-h-44">
+                            {JSON.stringify(call.arguments, null, 2)}
+                          </pre>
+                        </div>
+                        <div>
+                          <div className="text-[11px] font-semibold uppercase tracking-wider text-slate-400 mb-1.5">
+                            Verified Python Tool Output
+                          </div>
+                          <dl className="bg-[#0B1120] border border-slate-800 rounded-md divide-y divide-slate-800/80 text-xs">
+                            {Object.entries(call.resultSummary).map(([k, v]) => (
+                              <div
+                                key={k}
+                                className="px-3 py-1.5 flex items-center justify-between gap-3"
+                              >
+                                <dt className="text-slate-400 font-mono text-[11px]">{k}</dt>
+                                <dd className="font-mono tabular-nums text-slate-100 font-medium">
+                                  {String(v)}
+                                </dd>
+                              </div>
+                            ))}
+                          </dl>
+                        </div>
+                      </div>
+                    </div>
+                  )}
+                </div>
+              );
+            })}
+          </div>
+        </section>
+      )}
+
       {/* Section 1: Multi-Agent Execution Trace */}
       <section className="bg-[#111827] border border-slate-800 rounded-lg overflow-hidden">
         <div className="px-4 py-3.5 border-b border-slate-800 flex flex-wrap items-center justify-between gap-2">

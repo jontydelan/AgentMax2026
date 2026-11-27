@@ -1,5 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import { ChildProcess, spawn } from 'node:child_process';
 import express, { Request, Response } from 'express';
 import dotenv from 'dotenv';
 import { createServer as createViteServer } from 'vite';
@@ -10,30 +11,19 @@ import {
   CommittedPlanRecord,
   CustomShock,
   GuardrailOverrides,
-  OptimizationResult,
   ProductTier,
-  ScenarioParams,
 } from './src/engine/types.ts';
 import {
   TIMELINE_PRESETS,
-  formatInrCompact,
   parseAnnualPlanCsv,
   parseDailyMetricsCsv,
   parseOperationalConstraintsJson,
 } from './src/engine/dataLoader.ts';
-import {
-  parseScenarioPromptDeterministic,
-  runOptimizationWorkflow,
-  runScenarioSandbox,
-  runShockImpactAnalysis,
-} from './src/engine/agentWorkflow.ts';
+import { createBudgetMcpRuntime } from './src/mcp/budgetMcpServer.ts';
+import { createAgentOrchestrator } from './src/mcp/agentOrchestrator.ts';
 
-// Load standard .env first, then allow attached demo .env_ae004e03 if key is not already configured
+// Load standard server-side environment variables (.env or injected runtime secrets)
 dotenv.config();
-const demoEnvPath = path.resolve(process.cwd(), 'public/assets/aistudio/.env_ae004e03');
-if (!process.env.GROQ_API_KEY && !process.env.groq_api_key && fs.existsSync(demoEnvPath)) {
-  dotenv.config({ path: demoEnvPath, override: false });
-}
 
 function getGroqApiKey(): string | null {
   const key = process.env.GROQ_API_KEY || process.env.groq_api_key || '';
@@ -42,7 +32,121 @@ function getGroqApiKey(): string | null {
   return trimmed;
 }
 
-// Load real synthetic FinEdge Digital India datasets once at startup from confined assets directory
+/**
+ * Resolves and validates the configured Python FastAPI + LangChain service URL.
+ * Only reads from server-side environment config (never from user request input).
+ */
+function resolvePythonAgentBaseUrl(): { baseUrl: string; isLocal: boolean; port: number } {
+  const raw = (process.env.PYTHON_AGENT_URL || 'http://127.0.0.1:8001').trim();
+  try {
+    const parsed = new URL(raw);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+      throw new Error('Invalid protocol');
+    }
+    const isLocal = parsed.hostname === '127.0.0.1' || parsed.hostname === 'localhost';
+    const port = Number(parsed.port || (parsed.protocol === 'https:' ? 443 : 80));
+    return {
+      baseUrl: parsed.origin,
+      isLocal,
+      port: Number.isFinite(port) && port > 0 ? port : 8001,
+    };
+  } catch {
+    return { baseUrl: 'http://127.0.0.1:8001', isLocal: true, port: 8001 };
+  }
+}
+
+async function checkPythonHealth(baseUrl: string): Promise<Record<string, unknown> | null> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 1500);
+  try {
+    const res = await fetch(`${baseUrl}/health`, { signal: controller.signal });
+    if (!res.ok) return null;
+    return (await res.json()) as Record<string, unknown>;
+  } catch {
+    return null;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function ensurePythonAgentService(): Promise<{
+  baseUrl: string;
+  available: boolean;
+  health: Record<string, unknown> | null;
+  child: ChildProcess | null;
+}> {
+  const cfg = resolvePythonAgentBaseUrl();
+  const existing = await checkPythonHealth(cfg.baseUrl);
+  if (existing) {
+    return { baseUrl: cfg.baseUrl, available: true, health: existing, child: null };
+  }
+
+  if (!cfg.isLocal) {
+    return { baseUrl: cfg.baseUrl, available: false, health: null, child: null };
+  }
+
+  const venvUvicorn = path.resolve(process.cwd(), 'python_agent/.venv/bin/uvicorn');
+  const pythonAppFile = path.resolve(process.cwd(), 'python_agent/app.py');
+  if (!fs.existsSync(venvUvicorn) || !fs.existsSync(pythonAppFile)) {
+    return { baseUrl: cfg.baseUrl, available: false, health: null, child: null };
+  }
+
+  const child = spawn(
+    venvUvicorn,
+    ['app:app', '--app-dir', 'python_agent', '--host', '127.0.0.1', '--port', String(cfg.port)],
+    {
+      cwd: process.cwd(),
+      env: { ...process.env },
+      shell: false,
+      stdio: ['ignore', 'pipe', 'pipe'],
+    }
+  );
+
+  child.on('error', () => {
+    // Fallback will engage cleanly if spawn fails
+  });
+
+  // Wait up to 8 seconds for FastAPI + LangChain service to become ready
+  for (let i = 0; i < 32; i++) {
+    await new Promise((r) => setTimeout(r, 250));
+    const h = await checkPythonHealth(cfg.baseUrl);
+    if (h) {
+      return { baseUrl: cfg.baseUrl, available: true, health: h, child };
+    }
+  }
+
+  try {
+    child.kill('SIGTERM');
+  } catch {
+    // ignore
+  }
+  return { baseUrl: cfg.baseUrl, available: false, health: null, child: null };
+}
+
+async function proxyToPython<T = unknown>(
+  baseUrl: string,
+  endpointPath: string,
+  options: { method?: 'GET' | 'POST'; body?: unknown; timeoutMs?: number } = {}
+): Promise<{ ok: true; status: number; data: T } | { ok: false }> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), options.timeoutMs ?? 25000);
+  try {
+    const res = await fetch(`${baseUrl}${endpointPath}`, {
+      method: options.method ?? 'GET',
+      headers: options.body !== undefined ? { 'Content-Type': 'application/json' } : undefined,
+      body: options.body !== undefined ? JSON.stringify(options.body) : undefined,
+      signal: controller.signal,
+    });
+    const data = (await res.json()) as T;
+    return { ok: true, status: res.status, data };
+  } catch {
+    return { ok: false };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+// Load real synthetic FinEdge Digital India datasets once for resilience fallback
 const ASSETS_DIR = path.resolve(process.cwd(), 'public/assets/aistudio');
 const annualPlan = parseAnnualPlanCsv(
   fs.readFileSync(path.join(ASSETS_DIR, 'annual_budget_plan_v2_1f56e582.csv'), 'utf-8')
@@ -54,9 +158,7 @@ const constraints = parseOperationalConstraintsJson(
   fs.readFileSync(path.join(ASSETS_DIR, 'operational_constraints_v2_1523488b.json'), 'utf-8')
 );
 
-// Session-scoped executive audit ledger
 const committedPlans: CommittedPlanRecord[] = [];
-
 const CHANNEL_SET = new Set<string>(ALL_CHANNELS);
 const TIER_SET = new Set<string>(ALL_TIERS);
 const ISO_DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
@@ -94,12 +196,14 @@ function sanitizeCustomShock(raw: unknown): CustomShock | null {
   if (!raw || typeof raw !== 'object') return null;
   const obj = raw as Record<string, unknown>;
   if (!obj.enabled) return null;
-  const channel = typeof obj.channel === 'string' && CHANNEL_SET.has(obj.channel)
-    ? (obj.channel as Channel)
-    : 'Paid_Search';
-  const productTier = typeof obj.productTier === 'string' && TIER_SET.has(obj.productTier)
-    ? (obj.productTier as ProductTier)
-    : 'Premium_Loans';
+  const channel =
+    typeof obj.channel === 'string' && CHANNEL_SET.has(obj.channel)
+      ? (obj.channel as Channel)
+      : 'Paid_Search';
+  const productTier =
+    typeof obj.productTier === 'string' && TIER_SET.has(obj.productTier)
+      ? (obj.productTier as ProductTier)
+      : 'Premium_Loans';
   const cacIncreasePct =
     typeof obj.cacIncreasePct === 'number' && Number.isFinite(obj.cacIncreasePct)
       ? Math.min(1.5, Math.max(0.1, obj.cacIncreasePct))
@@ -118,390 +222,334 @@ function sanitizeCustomShock(raw: unknown): CustomShock | null {
   };
 }
 
-const GROQ_PRIMARY_MODEL = 'openai/gpt-oss-120b';
-const GROQ_FALLBACK_MODELS = ['openai/gpt-oss-20b', 'qwen/qwen3.8-27b'] as const;
+async function startServer() {
+  // 1. Start or connect to the Python FastAPI + LangChain microservice
+  const pythonSvc = await ensurePythonAgentService();
 
-/**
- * Calls Groq Chat Completions API at temperature=0 strictly for:
- * (a) Structured natural-language intent parsing (no math)
- * (b) Executive narrative synthesis grounded strictly in deterministic JSON outputs.
- */
-async function callGroqChat(
-  systemPrompt: string,
-  userPrompt: string,
-  options: { jsonMode?: boolean; maxTokens?: number; timeoutMs?: number } = {}
-): Promise<string | null> {
-  const apiKey = getGroqApiKey();
-  if (!apiKey) return null;
-
-  const modelsToTry = [GROQ_PRIMARY_MODEL, ...GROQ_FALLBACK_MODELS];
-
-  for (const model of modelsToTry) {
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), options.timeoutMs ?? 8000);
-
-    try {
-      const body: Record<string, unknown> = {
-        model,
-        temperature: 0,
-        max_completion_tokens: options.maxTokens ?? 1024,
-        messages: [
-          { role: 'system', content: systemPrompt },
-          { role: 'user', content: userPrompt },
-        ],
-      };
-      if (model.startsWith('openai/gpt-oss')) {
-        body.reasoning_effort = 'low';
+  const cleanupPython = () => {
+    if (pythonSvc.child && !pythonSvc.child.killed) {
+      try {
+        pythonSvc.child.kill('SIGTERM');
+      } catch {
+        // ignore
       }
-      if (options.jsonMode) {
-        body.response_format = { type: 'json_object' };
-      }
-
-      const res = await fetch('https://api.groq.com/openai/v1/chat/completions', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${apiKey}`,
-        },
-        body: JSON.stringify(body),
-        signal: controller.signal,
-      });
-
-      if (!res.ok) {
-        continue;
-      }
-
-      const data = (await res.json()) as {
-        choices?: { message?: { content?: string } }[];
-      };
-      const content = data?.choices?.[0]?.message?.content?.trim();
-      if (content) return content;
-    } catch {
-      // Try next supported free-tier model
-    } finally {
-      clearTimeout(timer);
     }
-  }
-
-  return null;
-}
-
-async function parseScenarioWithGroq(
-  userPrompt: string,
-  remainingMonths: string[]
-): Promise<ScenarioParams> {
-  const deterministic = parseScenarioPromptDeterministic(userPrompt);
-  const systemPrompt = `You are the Router Agent for FinEdge Digital India's Marketing Budget War Room.
-Extract structured What-If scenario parameters from the executive's natural language request.
-NEVER calculate ROAS or allocations. Output STRICT JSON matching this exact schema:
-{
-  "scenarioName": "Short 3-6 word title",
-  "intentType": "simulation" | "explanation",
-  "budgetDeltaInr": number (in Indian Rupees; 1 Lakh = 100000, 1 Crore = 10000000; negative for cuts, 0 if unchanged),
-  "targetMonths": array of YYYY-MM strings chosen from ${JSON.stringify(remainingMonths)} (empty array means all remaining months; Q3 = ["2026-07","2026-08","2026-09"], Q4 = ["2026-10","2026-11","2026-12"]),
-  "frozenChannels": array chosen from ["Paid_Search","Programmatic_Display","Paid_Social","Affiliate_Partners"],
-  "channelMaxShareCaps": object mapping channel name to decimal share between 0.10 and 0.45 (e.g. {"Paid_Search": 0.30}),
-  "priorityTiers": array chosen from ["Basic_Savings","Credit_Cards","Premium_Loans"]
-}`;
-
-  const raw = await callGroqChat(systemPrompt, userPrompt, {
-    jsonMode: true,
-    maxTokens: 1024,
-    timeoutMs: 8000,
+  };
+  process.on('exit', cleanupPython);
+  process.on('SIGINT', () => {
+    cleanupPython();
+    process.exit(0);
+  });
+  process.on('SIGTERM', () => {
+    cleanupPython();
+    process.exit(0);
   });
 
-  if (!raw) return deterministic;
+  // 2. Keep TypeScript MCP runtime ready purely as a resilience fallback
+  const mcpRuntime = await createBudgetMcpRuntime(dailyMetrics, annualPlan, constraints);
+  const orchestrator = createAgentOrchestrator({
+    mcpRuntime,
+    constraints,
+    getApiKey: getGroqApiKey,
+  });
+  const allowedMcpToolNames = new Set((await mcpRuntime.listToolsRaw()).map((t) => t.name));
 
-  try {
-    const parsed = JSON.parse(raw) as Record<string, unknown>;
-    const intentType = parsed.intentType === 'explanation' ? 'explanation' : 'simulation';
-    const budgetDeltaInr =
-      typeof parsed.budgetDeltaInr === 'number' && Number.isFinite(parsed.budgetDeltaInr)
-        ? Math.max(-100_000_000, Math.min(100_000_000, Math.round(parsed.budgetDeltaInr)))
-        : deterministic.budgetDeltaInr;
-
-    const validMonths = new Set(remainingMonths);
-    const targetMonths = Array.isArray(parsed.targetMonths)
-      ? parsed.targetMonths.filter((m): m is string => typeof m === 'string' && validMonths.has(m))
-      : deterministic.targetMonths;
-
-    const frozenChannels = Array.isArray(parsed.frozenChannels)
-      ? parsed.frozenChannels.filter((c): c is Channel => typeof c === 'string' && CHANNEL_SET.has(c))
-      : deterministic.frozenChannels;
-
-    const priorityTiers = Array.isArray(parsed.priorityTiers)
-      ? parsed.priorityTiers.filter((t): t is ProductTier => typeof t === 'string' && TIER_SET.has(t))
-      : deterministic.priorityTiers;
-
-    const channelMaxShareCaps: Partial<Record<Channel, number>> = {};
-    if (parsed.channelMaxShareCaps && typeof parsed.channelMaxShareCaps === 'object') {
-      for (const [k, v] of Object.entries(parsed.channelMaxShareCaps as Record<string, unknown>)) {
-        if (CHANNEL_SET.has(k) && typeof v === 'number' && Number.isFinite(v)) {
-          const normalized = v > 1 ? v / 100 : v;
-          channelMaxShareCaps[k as Channel] = Math.min(0.45, Math.max(0.1, normalized));
-        }
-      }
-    }
-
-    const scenarioName =
-      typeof parsed.scenarioName === 'string' && parsed.scenarioName.trim().length > 0
-        ? parsed.scenarioName.trim().slice(0, 64)
-        : deterministic.scenarioName;
-
-    return {
-      scenarioName,
-      intentType,
-      budgetDeltaInr,
-      targetMonths,
-      frozenChannels,
-      channelMaxShareCaps,
-      priorityTiers,
-      parsedBy: 'groq',
-    };
-  } catch {
-    return deterministic;
-  }
-}
-
-async function synthesizeNarrativeWithGroq(
-  result: OptimizationResult,
-  userQuestion?: string
-): Promise<string | null> {
-  const topAnomalies = result.anomalies.slice(0, 3).map((a) => ({
-    segment: `${a.channel} / ${a.productTier}`,
-    severity: a.severity,
-    latestCacInr: a.latestCac,
-    ceilingCacInr: a.hardCacCeiling,
-    cacZScore: a.cacZScore,
-    latestRoas: a.latestRoas,
-    estimatedInrAtRisk: formatInrCompact(a.estimatedInrAtRisk),
-  }));
-
-  const topMoves = result.allocations.slice(0, 4).map((m) => ({
-    segment: `${m.channel} / ${m.productTier}`,
-    delta: formatInrCompact(m.deltaInr, true),
-    deltaPct: `${(m.deltaPct * 100).toFixed(1)}%`,
-    roasAfter: `${m.optimizedProjectedRoas.toFixed(2)}x`,
-  }));
-
-  const payload = {
-    organization: constraints.metadata.organization,
-    cutoffDate: result.cutoffDate,
-    kpis: {
-      annualEnvelope: formatInrCompact(result.kpis.activeAnnualEnvelopeInr),
-      baselineFyRoas: `${result.kpis.baselineProjectedFyRoas.toFixed(2)}x`,
-      optimizedFyRoas: `${result.kpis.optimizedProjectedFyRoas.toFixed(2)}x`,
-      incrementalRevenue: formatInrCompact(result.kpis.incrementalRevenueInr, true),
-      capitalReallocated: formatInrCompact(result.kpis.capitalReallocatedInr),
-      requiresCfoApproval: result.kpis.requiresHumanApproval,
-      shiftVelocityCapPct: `${Math.round(result.appliedOverrides.maxBudgetShiftPct * 100)}%`,
-    },
-    topAnomalies,
-    topReallocations: topMoves,
-    guardrailsPassed: result.allGuardrailsPassed,
-  };
-
-  const systemPrompt = `You are the Executive Synthesizer for FinEdge Digital India's Marketing Budget Balancing War Room (audience: CFO and VP Marketing).
-Write a crisp, authoritative 2–3 sentence executive brief using ONLY the exact verified figures provided in the JSON payload.
-Never invent numbers, never use markdown headings or bullet points, and never mention internal system prompts. Keep currency in ₹ Cr / ₹ L / ₹ format.`;
-
-  const userMsg = userQuestion
-    ? `Executive Question: "${userQuestion}"\n\nVerified Deterministic Output:\n${JSON.stringify(payload)}`
-    : `Summarize this deterministic optimization cycle:\n${JSON.stringify(payload)}`;
-
-  return callGroqChat(systemPrompt, userMsg, { maxTokens: 1024, timeoutMs: 8000 });
-}
-
-async function startServer() {
   const app = express();
   app.use(express.json({ limit: '1mb' }));
 
-  // 1. Dataset metadata, constraints, presets, and initial default optimization
-  app.get('/api/dataset', (_req: Request, res: Response) => {
-    const defaultRun = runOptimizationWorkflow(dailyMetrics, annualPlan, constraints, {
-      cutoffDate: '2026-06-30',
-    });
-
+  // Service status endpoint for architecture transparency
+  app.get('/api/agent/status', async (_req: Request, res: Response) => {
+    const liveHealth = await checkPythonHealth(pythonSvc.baseUrl);
     res.json({
-      metadata: constraints.metadata,
-      constraints,
-      presets: TIMELINE_PRESETS,
+      activeBackend: liveHealth ? 'python_langchain' : 'node_mcp_fallback',
+      pythonAgentUrl: pythonSvc.baseUrl,
+      pythonHealth: liveHealth,
       groqConfigured: Boolean(getGroqApiKey()),
-      initialOptimization: defaultRun,
-      auditLedger: committedPlans,
     });
   });
 
-  // 2. Run Autonomous Multi-Agent Optimization Cycle
-  app.post('/api/agent/optimize', async (req: Request, res: Response) => {
+  // 0. Tool Discovery & Direct Tool Invocation
+  app.get('/api/mcp/tools', async (_req: Request, res: Response) => {
+    const proxied = await proxyToPython(pythonSvc.baseUrl, '/api/mcp/tools');
+    if (proxied.ok) {
+      res.status(proxied.status).json(proxied.data);
+      return;
+    }
     try {
-      const cutoffDate = sanitizeCutoffDate(req.body?.cutoffDate);
-      const guardrailOverrides = sanitizeGuardrailOverrides(req.body?.guardrailOverrides);
-      const customShock = sanitizeCustomShock(req.body?.customShock);
-
-      const result = runOptimizationWorkflow(dailyMetrics, annualPlan, constraints, {
-        cutoffDate,
-        guardrailOverrides,
-        customShock,
+      const tools = await mcpRuntime.listToolsRaw();
+      res.json({
+        serverName: mcpRuntime.serverName,
+        protocolVersion: mcpRuntime.protocolVersion,
+        toolCount: tools.length,
+        tools,
       });
-
-      // Optionally enrich Executive Synthesizer step with Groq (zero math; strict deterministic grounding)
-      const groqNarrative = await synthesizeNarrativeWithGroq(result);
-      if (groqNarrative) {
-        result.executiveNarrative = groqNarrative;
-        result.narrativeSource = 'groq';
-        const synthStep = result.trace[result.trace.length - 1];
-        if (synthStep) {
-          synthStep.note =
-            `Groq ${GROQ_PRIMARY_MODEL} (temp=0) synthesized executive brief strictly grounded in deterministic outputs.`;
-        }
-      }
-
-      res.json(result);
     } catch (err) {
-      const message = err instanceof Error ? err.message : 'Optimization workflow failed.';
-      res.status(400).json({ error: message });
+      res.status(500).json({
+        error: err instanceof Error ? err.message : 'Unable to list tools.',
+      });
     }
   });
 
-  // 3. Interactive What-If Scenario Copilot (Groq Intent Parser + Deterministic Sandbox)
-  app.post('/api/agent/simulate', async (req: Request, res: Response) => {
+  app.post('/api/mcp/call', async (req: Request, res: Response) => {
+    const name = typeof req.body?.name === 'string' ? req.body.name.trim() : '';
+    if (!name || !allowedMcpToolNames.has(name)) {
+      res.status(400).json({ error: `Unknown tool: ${name}` });
+      return;
+    }
+    const rawArgs =
+      req.body?.arguments && typeof req.body.arguments === 'object'
+        ? (req.body.arguments as Record<string, unknown>)
+        : {};
+
+    const proxied = await proxyToPython(pythonSvc.baseUrl, '/api/mcp/call', {
+      method: 'POST',
+      body: { name, arguments: rawArgs },
+    });
+    if (proxied.ok) {
+      res.status(proxied.status).json(proxied.data);
+      return;
+    }
+
     try {
-      const prompt = typeof req.body?.prompt === 'string' ? req.body.prompt.trim().slice(0, 600) : '';
-      if (!prompt) {
-        res.status(400).json({ error: 'Please enter a what-if scenario or question.' });
-        return;
-      }
+      const toolResult = await mcpRuntime.callTool(name, rawArgs);
+      res.json({
+        serverName: mcpRuntime.serverName,
+        toolName: name,
+        durationMs: toolResult.durationMs,
+        isError: toolResult.isError,
+        result: toolResult.parsed,
+      });
+    } catch (err) {
+      res.status(400).json({
+        error: err instanceof Error ? err.message : 'Tool invocation failed.',
+      });
+    }
+  });
 
-      const cutoffDate = sanitizeCutoffDate(req.body?.cutoffDate);
-      const guardrailOverrides = sanitizeGuardrailOverrides(req.body?.guardrailOverrides);
-      const customShock = sanitizeCustomShock(req.body?.customShock);
+  // 1. Dataset metadata, constraints, presets, and initial optimization
+  app.get('/api/dataset', async (_req: Request, res: Response) => {
+    const proxied = await proxyToPython(pythonSvc.baseUrl, '/api/dataset');
+    if (proxied.ok) {
+      res.status(proxied.status).json(proxied.data);
+      return;
+    }
+    try {
+      const defaultRun = await orchestrator.runAgenticOptimization({
+        cutoffDate: '2026-06-30',
+        skipLlm: true,
+      });
+      const mcpTools = await mcpRuntime.listToolSummaries();
 
-      const baseRun = runOptimizationWorkflow(dailyMetrics, annualPlan, constraints, {
+      res.json({
+        metadata: constraints.metadata,
+        constraints,
+        presets: TIMELINE_PRESETS,
+        groqConfigured: Boolean(getGroqApiKey()),
+        mcpServer: {
+          serverName: mcpRuntime.serverName,
+          protocolVersion: mcpRuntime.protocolVersion,
+          tools: mcpTools,
+        },
+        initialOptimization: defaultRun,
+        auditLedger: committedPlans,
+      });
+    } catch (err) {
+      res.status(500).json({
+        error: err instanceof Error ? err.message : 'Failed to initialize dataset.',
+      });
+    }
+  });
+
+  // 2. Autonomous Multi-Agent Optimization Cycle
+  app.post('/api/agent/optimize', async (req: Request, res: Response) => {
+    const cutoffDate = sanitizeCutoffDate(req.body?.cutoffDate);
+    const guardrailOverrides = sanitizeGuardrailOverrides(req.body?.guardrailOverrides);
+    const customShock = sanitizeCustomShock(req.body?.customShock);
+
+    const proxied = await proxyToPython(pythonSvc.baseUrl, '/api/agent/optimize', {
+      method: 'POST',
+      body: { cutoffDate, guardrailOverrides, customShock },
+    });
+    if (proxied.ok) {
+      res.status(proxied.status).json(proxied.data);
+      return;
+    }
+
+    try {
+      const result = await orchestrator.runAgenticOptimization({
         cutoffDate,
         guardrailOverrides,
         customShock,
       });
+      res.json(result);
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Optimization failed.' });
+    }
+  });
 
-      const parsedParams = await parseScenarioWithGroq(prompt, baseRun.remainingMonths);
-      const scenarioResult = runScenarioSandbox(
-        dailyMetrics,
-        annualPlan,
-        constraints,
-        baseRun,
+  // 3. Executive Brainstorming Free-Chat Scenario Sandbox (Multi-turn Conversation + Tools)
+  app.post('/api/agent/simulate', async (req: Request, res: Response) => {
+    const prompt =
+      typeof req.body?.prompt === 'string' ? req.body.prompt.trim().slice(0, 600) : '';
+    if (!prompt) {
+      res.status(400).json({ error: 'Please enter a what-if scenario or question.' });
+      return;
+    }
+
+    const cutoffDate = sanitizeCutoffDate(req.body?.cutoffDate);
+    const guardrailOverrides = sanitizeGuardrailOverrides(req.body?.guardrailOverrides);
+    const customShock = sanitizeCustomShock(req.body?.customShock);
+    const sessionId =
+      typeof req.body?.sessionId === 'string' ? req.body.sessionId.slice(0, 64) : undefined;
+    const history = Array.isArray(req.body?.history)
+      ? req.body.history
+          .filter(
+            (t: unknown): t is { role: 'user' | 'assistant'; text: string } =>
+              Boolean(t) &&
+              typeof t === 'object' &&
+              ((t as { role?: unknown }).role === 'user' ||
+                (t as { role?: unknown }).role === 'assistant') &&
+              typeof (t as { text?: unknown }).text === 'string'
+          )
+          .slice(-6)
+          .map((t: { role: 'user' | 'assistant'; text: string }) => ({
+            role: t.role,
+            text: t.text.slice(0, 1200),
+          }))
+      : undefined;
+
+    const proxied = await proxyToPython(pythonSvc.baseUrl, '/api/agent/simulate', {
+      method: 'POST',
+      body: { prompt, cutoffDate, guardrailOverrides, customShock, sessionId, history },
+    });
+    if (proxied.ok) {
+      res.status(proxied.status).json(proxied.data);
+      return;
+    }
+
+    try {
+      const scenarioResult = await orchestrator.runAgenticScenarioChat({
         prompt,
-        parsedParams
-      );
-
-      const groqReply = await synthesizeNarrativeWithGroq(
-        scenarioResult.simulatedOptimization,
-        prompt
-      );
-      if (groqReply) {
-        scenarioResult.assistantReply = groqReply;
-        scenarioResult.replySource = 'groq';
-      }
-
+        cutoffDate,
+        guardrailOverrides,
+        customShock,
+      });
       res.json(scenarioResult);
     } catch (err) {
-      const message = err instanceof Error ? err.message : 'Scenario simulation failed.';
-      res.status(400).json({ error: message });
+      res.status(400).json({
+        error: err instanceof Error ? err.message : 'Scenario simulation failed.',
+      });
     }
   });
 
   // 3b. Dedicated Shock Lab Stress-Test Endpoint
   app.post('/api/agent/shock-test', async (req: Request, res: Response) => {
+    const cutoffDate = sanitizeCutoffDate(req.body?.cutoffDate);
+    const guardrailOverrides = sanitizeGuardrailOverrides(req.body?.guardrailOverrides);
+    const customShock = sanitizeCustomShock({
+      ...(req.body?.customShock ?? {}),
+      enabled: true,
+    });
+
+    if (!customShock) {
+      res.status(400).json({ error: 'Invalid shock configuration.' });
+      return;
+    }
+
+    const proxied = await proxyToPython(pythonSvc.baseUrl, '/api/agent/shock-test', {
+      method: 'POST',
+      body: { cutoffDate, guardrailOverrides, customShock },
+    });
+    if (proxied.ok) {
+      res.status(proxied.status).json(proxied.data);
+      return;
+    }
+
     try {
-      const cutoffDate = sanitizeCutoffDate(req.body?.cutoffDate);
-      const guardrailOverrides = sanitizeGuardrailOverrides(req.body?.guardrailOverrides);
-      const customShock = sanitizeCustomShock({
-        ...(req.body?.customShock ?? {}),
-        enabled: true,
-      });
-
-      if (!customShock) {
-        res.status(400).json({ error: 'Invalid shock configuration.' });
-        return;
-      }
-
-      const impact = runShockImpactAnalysis(dailyMetrics, annualPlan, constraints, {
+      const impact = await orchestrator.runAgenticShockTest({
         cutoffDate,
         guardrailOverrides,
         customShock,
       });
-
-      const groqNarrative = await synthesizeNarrativeWithGroq(impact.shockedRun);
-      if (groqNarrative) {
-        impact.shockedRun.executiveNarrative = groqNarrative;
-        impact.shockedRun.narrativeSource = 'groq';
-      }
-
       res.json(impact);
     } catch (err) {
-      const message = err instanceof Error ? err.message : 'Shock stress-test failed.';
-      res.status(400).json({ error: message });
+      res.status(400).json({
+        error: err instanceof Error ? err.message : 'Shock stress-test failed.',
+      });
     }
   });
 
   // 4. Human-in-the-Loop Plan Commit & Audit Ledger
-  app.get('/api/plan/audit', (_req: Request, res: Response) => {
+  app.get('/api/plan/audit', async (_req: Request, res: Response) => {
+    const proxied = await proxyToPython(pythonSvc.baseUrl, '/api/plan/audit');
+    if (proxied.ok) {
+      res.status(proxied.status).json(proxied.data);
+      return;
+    }
     res.json({ auditLedger: committedPlans });
   });
 
-  app.post('/api/plan/commit', (req: Request, res: Response) => {
+  app.post('/api/plan/commit', async (req: Request, res: Response) => {
     const body = req.body ?? {};
     const runId = typeof body.runId === 'string' ? body.runId.slice(0, 64) : '';
-    const cutoffDate = sanitizeCutoffDate(body.cutoffDate);
-    const approverName =
-      typeof body.approverName === 'string' && body.approverName.trim()
-        ? body.approverName.trim().slice(0, 80)
-        : 'Ananya Deshmukh';
-    const approverRole =
-      typeof body.approverRole === 'string' && body.approverRole.trim()
-        ? body.approverRole.trim().slice(0, 80)
-        : 'VP Marketing & CFO Co-Sign';
-    const approvalNote =
-      typeof body.approvalNote === 'string'
-        ? body.approvalNote.trim().slice(0, 240)
-        : 'Approved following deterministic guardrail verification.';
-    const capitalReallocatedInr =
-      typeof body.capitalReallocatedInr === 'number' && Number.isFinite(body.capitalReallocatedInr)
-        ? Math.max(0, Math.round(body.capitalReallocatedInr))
-        : 0;
-    const projectedRoasAfter =
-      typeof body.projectedRoasAfter === 'number' && Number.isFinite(body.projectedRoasAfter)
-        ? Number(body.projectedRoasAfter.toFixed(2))
-        : 0;
-    const incrementalRevenueInr =
-      typeof body.incrementalRevenueInr === 'number' && Number.isFinite(body.incrementalRevenueInr)
-        ? Math.round(body.incrementalRevenueInr)
-        : 0;
-    const source = body.source === 'promoted_scenario' ? 'promoted_scenario' : 'autonomous_cycle';
-    const scenarioName =
-      typeof body.scenarioName === 'string' ? body.scenarioName.trim().slice(0, 80) : undefined;
-
     if (!runId) {
       res.status(400).json({ error: 'Missing optimization runId for approval commit.' });
+      return;
+    }
+
+    const sanitizedPayload = {
+      runId,
+      cutoffDate: sanitizeCutoffDate(body.cutoffDate),
+      approverName:
+        typeof body.approverName === 'string' && body.approverName.trim()
+          ? body.approverName.trim().slice(0, 80)
+          : 'Ananya Deshmukh',
+      approverRole:
+        typeof body.approverRole === 'string' && body.approverRole.trim()
+          ? body.approverRole.trim().slice(0, 80)
+          : 'VP Marketing & CFO Co-Sign',
+      approvalNote:
+        typeof body.approvalNote === 'string'
+          ? body.approvalNote.trim().slice(0, 240)
+          : 'Approved following deterministic guardrail verification.',
+      capitalReallocatedInr:
+        typeof body.capitalReallocatedInr === 'number' &&
+        Number.isFinite(body.capitalReallocatedInr)
+          ? Math.max(0, Math.round(body.capitalReallocatedInr))
+          : 0,
+      projectedRoasAfter:
+        typeof body.projectedRoasAfter === 'number' && Number.isFinite(body.projectedRoasAfter)
+          ? Number(body.projectedRoasAfter.toFixed(2))
+          : 0,
+      incrementalRevenueInr:
+        typeof body.incrementalRevenueInr === 'number' &&
+        Number.isFinite(body.incrementalRevenueInr)
+          ? Math.round(body.incrementalRevenueInr)
+          : 0,
+      source: (body.source === 'promoted_scenario'
+        ? 'promoted_scenario'
+        : 'autonomous_cycle') as CommittedPlanRecord['source'],
+      scenarioName:
+        typeof body.scenarioName === 'string' ? body.scenarioName.trim().slice(0, 80) : undefined,
+    };
+
+    const proxied = await proxyToPython(pythonSvc.baseUrl, '/api/plan/commit', {
+      method: 'POST',
+      body: sanitizedPayload,
+    });
+    if (proxied.ok) {
+      res.status(proxied.status).json(proxied.data);
       return;
     }
 
     const record: CommittedPlanRecord = {
       commitId: `CMT_${Date.now().toString(36).toUpperCase()}`,
       committedAt: new Date().toISOString(),
-      runId,
-      cutoffDate,
-      approverName,
-      approverRole,
-      approvalNote,
-      capitalReallocatedInr,
-      projectedRoasAfter,
-      incrementalRevenueInr,
+      ...sanitizedPayload,
       exceededCfoThreshold:
-        capitalReallocatedInr > constraints.risk_guardrails.require_human_approval_above_shift_inr,
-      source,
-      scenarioName,
+        sanitizedPayload.capitalReallocatedInr >
+        constraints.risk_guardrails.require_human_approval_above_shift_inr,
     };
-
     committedPlans.unshift(record);
     res.status(201).json({ record, auditLedger: committedPlans });
   });
@@ -524,7 +572,13 @@ async function startServer() {
 
   const PORT = Number(process.env.PORT || 3000);
   app.listen(PORT, '0.0.0.0', () => {
-    console.log(`FinEdge Budget War Room running at http://localhost:${PORT}`);
+    console.log(
+      `FinEdge Budget War Room running at http://localhost:${PORT} (Backend: ${
+        pythonSvc.available
+          ? `Python LangChain FastAPI @ ${pythonSvc.baseUrl}`
+          : `Node MCP Fallback (${mcpRuntime.serverName})`
+      })`
+    );
   });
 }
 

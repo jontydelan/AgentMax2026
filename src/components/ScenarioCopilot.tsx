@@ -37,9 +37,9 @@ interface ScenarioCopilotProps {
 }
 
 const EXECUTIVE_QUICK_PROMPTS = [
+  'Affiliate Partners is underperforming — cut Affiliate by 20% and shift capital to Paid Social',
   'Add ₹50L to Q3 for Premium Loans and freeze Programmatic Display',
-  'Cap Paid Search at 28% of spend and shift surplus to Affiliate Partners',
-  'Cut Q4 Programmatic Display by ₹30L and prioritize Credit Cards',
+  'Cap Paid Search at 28% of spend and shift surplus to Paid Social',
   'Why did you cap Paid Search reduction at 20% instead of 40%?',
 ];
 
@@ -126,7 +126,7 @@ export function ScenarioCopilot({
               Executive Brainstorming Chat
             </h2>
             <p className="text-xs text-slate-400 mt-0.5">
-              Natural-language strategy copilot · Parsed via Groq, verified deterministically
+              Multi-turn strategy copilot · Python + LangChain Agent &amp; Computation Tools
             </p>
           </div>
 
@@ -273,7 +273,7 @@ export function ScenarioCopilot({
                   onClick={() => onRunSimulation(EXECUTIVE_QUICK_PROMPTS[0])}
                   className="px-4 py-2 rounded-md bg-teal-600 hover:bg-teal-500 text-slate-950 text-xs font-semibold transition-colors cursor-pointer"
                 >
-                  Try Sample: +₹50L Q3 Premium Loans
+                  Try Sample: Cut Affiliate 20% → Paid Social
                 </button>
               </div>
             </div>
@@ -354,7 +354,11 @@ export function ScenarioCopilot({
                   </strong>
                 </span>
                 <span className="ml-auto font-mono text-slate-500">
-                  Parser: {latestScenario.params.parsedBy === 'groq' ? 'Groq + Validator' : 'Deterministic'}
+                  {latestScenario.mcpSession?.orchestrationMode === 'llm_tool_calling'
+                    ? `Python LangChain + Groq · ${latestScenario.mcpSession.toolCallCount} Tools`
+                    : latestScenario.mcpSession
+                      ? `${latestScenario.mcpSession.orchestratorModel} · ${latestScenario.mcpSession.toolCallCount} Tools`
+                      : `Parser: ${latestScenario.params.parsedBy === 'groq' ? 'Groq + Validator' : 'Deterministic'}`}
                 </span>
               </div>
 

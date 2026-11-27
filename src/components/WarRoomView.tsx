@@ -413,9 +413,11 @@ export function WarRoomView({
               </span>
               <span className="text-slate-600">·</span>
               <span>
-                {optimization.narrativeSource === 'groq'
-                  ? 'Synthesized via Groq openai/gpt-oss-120b (temp=0)'
-                  : 'Deterministic Neuro-Symbolic Engine'}
+                {optimization.mcpSession?.orchestrationMode === 'llm_tool_calling'
+                  ? `Python LangChain (${optimization.mcpSession.orchestratorModel}) · ${optimization.mcpSession.toolCallCount} Tool Calls`
+                  : optimization.mcpSession
+                    ? `${optimization.mcpSession.orchestratorModel} (${optimization.mcpSession.toolCallCount} Tool Calls)`
+                    : 'Deterministic Neuro-Symbolic Engine'}
               </span>
               <span className="text-slate-600">·</span>
               <span className="text-emerald-400 font-semibold">
@@ -538,10 +540,11 @@ export function WarRoomView({
             <ShieldCheck className="w-4 h-4 text-teal-400" />
             <div>
               <span className="text-xs font-semibold text-slate-100">
-                Neuro-Symbolic Agent Trace, Risk Guardrails &amp; Executive Decision Ledger
+                Python LangChain Agent Trace, Risk Guardrails &amp; Executive Decision Ledger
               </span>
               <span className="text-xs text-slate-400 ml-2 hidden sm:inline">
-                · {optimization.trace.length} agent steps · {optimization.guardrailChecks.length} rules ·{' '}
+                · {optimization.mcpSession?.toolCallCount ?? 0} tool calls ·{' '}
+                {optimization.guardrailChecks.length} rules ·{' '}
                 {auditLedger.length} committed approval{auditLedger.length === 1 ? '' : 's'}
               </span>
             </div>

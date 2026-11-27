@@ -217,6 +217,76 @@ export interface AgentTraceStep {
   note: string;
 }
 
+export type DirectiveAction = 'trim' | 'boost' | 'freeze' | 'auto';
+
+export interface AgentSegmentDirective {
+  action: DirectiveAction;
+  targetShiftPct?: number; // e.g. 0.20 for 20% trim or boost
+  reason?: string;
+}
+
+export interface AgentChannelDirective {
+  action: DirectiveAction;
+  targetShiftPct?: number; // e.g. 0.20 for 20% trim or boost
+  reason?: string;
+}
+
+export interface AgentOptimizationDirectives {
+  rationale?: string;
+  segmentActions?: Record<string, AgentSegmentDirective>;
+  channelActions?: Partial<Record<Channel, AgentChannelDirective>>;
+}
+
+export interface SegmentEfficiencyMetric {
+  key: string;
+  channel: Channel;
+  productTier: ProductTier;
+  plannedRemainingInr: number;
+  targetRoas: number;
+  observed7dRoas: number;
+  observed14dRoas: number;
+  effectiveRoas: number;
+  planRelativeEfficiency: number; // observed / target (< 1.0 means underperforming plan)
+  recent7dCacInr: number;
+  targetCacInr: number;
+  hardCacCeilingInr: number;
+  hardRoasFloor: number;
+  anomalySeverity: AnomalySeverity;
+  cacZScore: number;
+  recommendedAction: DirectiveAction;
+  recommendationReason: string;
+}
+
+export interface McpToolDefinitionSummary {
+  name: string;
+  description: string;
+  inputKeys: string[];
+}
+
+export interface McpToolCallRecord {
+  callId: string;
+  step: number;
+  toolName: string;
+  serverName: string;
+  initiatedBy: 'llm_agent' | 'mcp_supervisor';
+  status: 'ok' | 'warning' | 'error';
+  durationMs: number;
+  arguments: Record<string, unknown>;
+  resultSummary: Record<string, string | number | boolean>;
+  agentReasoning?: string;
+}
+
+export interface McpSessionMetadata {
+  serverName: string;
+  protocolVersion: string;
+  orchestratorModel: string;
+  orchestrationMode: 'llm_tool_calling' | 'mcp_deterministic_fallback';
+  totalDurationMs: number;
+  toolCallCount: number;
+  availableTools: McpToolDefinitionSummary[];
+  toolCalls: McpToolCallRecord[];
+}
+
 export interface KpiSummary {
   totalAnnualBudgetInr: number;
   activeAnnualEnvelopeInr: number;
@@ -244,6 +314,7 @@ export interface OptimizationRequest {
   guardrailOverrides?: GuardrailOverrides;
   customShock?: CustomShock | null;
   scenarioParams?: ScenarioParams | null;
+  agentDirectives?: AgentOptimizationDirectives | null;
 }
 
 export interface ScenarioParams {
@@ -254,6 +325,8 @@ export interface ScenarioParams {
   frozenChannels: Channel[];
   channelMaxShareCaps: Partial<Record<Channel, number>>; // e.g. { Paid_Search: 0.30 }
   priorityTiers: ProductTier[]; // boost weight on specified product tiers
+  channelDirectives?: Partial<Record<Channel, AgentChannelDirective>>;
+  segmentDirectives?: Record<string, AgentSegmentDirective>;
   parsedBy: 'groq' | 'deterministic';
 }
 
@@ -369,6 +442,8 @@ export interface OptimizationResult {
     lockedChannels: Channel[];
   };
   appliedShock: CustomShock | null;
+  agentDirectivesApplied?: AgentOptimizationDirectives | null;
+  mcpSession?: McpSessionMetadata;
 }
 
 export interface ScenarioResult {
@@ -392,6 +467,7 @@ export interface ScenarioResult {
     recommendedInr: number;
     simulatedInr: number;
   }[];
+  mcpSession?: McpSessionMetadata;
 }
 
 export interface CommittedPlanRecord {
