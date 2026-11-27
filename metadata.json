@@ -1,0 +1,6 @@
+{
+  "name": "FinEdge Budget War Room",
+  "description": "Autonomous marketing budget balancing war room with neuro-symbolic anomaly detection, deterministic constrained reallocation, interactive what-if scenario copilot, and human-in-the-loop governance for FinEdge Digital India.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

@@ -1,0 +1,69 @@
+{
+  "metadata": {
+    "organization": "FinEdge Digital India Pvt. Ltd.",
+    "fiscal_year": "2026",
+    "currency": "INR",
+    "total_annual_budget_inr": 250386850.0,
+    "reallocation_cadence": "weekly",
+    "plan_alignment_cadence": "monthly"
+  },
+  "risk_guardrails": {
+    "max_budget_shift_pct_per_cycle": 0.2,
+    "min_channel_spend_floor_pct": 0.1,
+    "max_single_channel_concentration_pct": 0.45,
+    "max_monthly_plan_variance_pct": 0.15,
+    "require_human_approval_above_shift_inr": 1500000
+  },
+  "anomaly_detection": {
+    "method": "rolling_z_score",
+    "rolling_window_days": 14,
+    "z_score_warning_threshold": 2.0,
+    "z_score_critical_threshold": 2.5,
+    "min_consecutive_breach_days": 3,
+    "monitored_metrics": [
+      "cac_inr",
+      "roas",
+      "ctr_pct",
+      "cvr_pct"
+    ]
+  },
+  "product_tier_constraints": {
+    "Basic_Savings": {
+      "max_cac_inr": 950,
+      "min_roas": 2.5,
+      "regulatory_compliance_level": "Standard_KYC"
+    },
+    "Credit_Cards": {
+      "max_cac_inr": 3400,
+      "min_roas": 2.6,
+      "regulatory_compliance_level": "RBI_Card_Disclosure"
+    },
+    "Premium_Loans": {
+      "max_cac_inr": 7200,
+      "min_roas": 3.5,
+      "regulatory_compliance_level": "RBI_Digital_Lending_Strict"
+    }
+  },
+  "attribution_rules": {
+    "Paid_Search": {
+      "ecosystem": "Walled_Garden",
+      "click_lookback_days": 30,
+      "view_through_weight": 0.0
+    },
+    "Paid_Social": {
+      "ecosystem": "Walled_Garden",
+      "click_lookback_days": 7,
+      "view_through_weight": 0.15
+    },
+    "Programmatic_Display": {
+      "ecosystem": "Open_Web",
+      "click_lookback_days": 14,
+      "view_through_weight": 0.25
+    },
+    "Affiliate_Partners": {
+      "ecosystem": "Open_Web",
+      "click_lookback_days": 30,
+      "view_through_weight": 0.0
+    }
+  }
+}
