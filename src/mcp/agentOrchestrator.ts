@@ -15,9 +15,21 @@ import {
   parseScenarioPromptDeterministic,
 } from '../engine/agentWorkflow.ts';
 import { BudgetMcpRuntime, McpToolRawDefinition } from './budgetMcpServer.ts';
+import { logLlmApiCallNode, serializeChatMessagesForLog } from './llmCsvLogger.ts';
 
+export const OPENAI_FALLBACK_MODELS = ['gpt-4o'] as const;
 export const GROQ_PRIMARY_MODEL = 'openai/gpt-oss-120b';
 export const GROQ_FALLBACK_MODELS = ['openai/gpt-oss-20b', 'qwen/qwen3.8-27b'] as const;
+
+export type LlmProvider = 'openai' | 'groq';
+
+interface LlmCandidate {
+  provider: LlmProvider;
+  apiType: string;
+  endpointUrl: string;
+  apiKey: string;
+  model: string;
+}
 
 interface OpenAiToolCall {
   id: string;
@@ -36,7 +48,8 @@ interface ChatMessage {
   name?: string;
 }
 
-interface GroqTurnResponse {
+interface LlmTurnResponse {
+  provider: LlmProvider;
   modelUsed: string;
   message: {
     role: 'assistant';
@@ -145,71 +158,161 @@ function summarizeToolResult(
   return { status: 'ok' };
 }
 
-async function callGroqWithTools(
-  apiKey: string,
+function buildLlmCandidates(
+  openAiKey: string | null,
+  groqKey: string | null
+): LlmCandidate[] {
+  const candidates: LlmCandidate[] = [];
+  if (openAiKey) {
+    const primaryOpenAi = (process.env.OPENAI_MODEL || 'gpt-4o-mini').trim() || 'gpt-4o-mini';
+    const openAiModels = Array.from(new Set([primaryOpenAi, ...OPENAI_FALLBACK_MODELS]));
+    for (const model of openAiModels) {
+      candidates.push({
+        provider: 'openai',
+        apiType: 'openai',
+        endpointUrl: 'https://api.openai.com/v1/chat/completions',
+        apiKey: openAiKey,
+        model,
+      });
+    }
+  }
+  if (groqKey) {
+    const groqModels = [GROQ_PRIMARY_MODEL, ...GROQ_FALLBACK_MODELS];
+    for (const model of groqModels) {
+      candidates.push({
+        provider: 'groq',
+        apiType: 'groq',
+        endpointUrl: 'https://api.groq.com/openai/v1/chat/completions',
+        apiKey: groqKey,
+        model,
+      });
+    }
+  }
+  return candidates;
+}
+
+function modelSupportsTemperature(provider: LlmProvider, model: string): boolean {
+  if (provider !== 'openai') return true;
+  const norm = model.trim().toLowerCase();
+  if (
+    norm.startsWith('gpt-6') ||
+    norm.startsWith('gpt-5') ||
+    norm.startsWith('o1') ||
+    norm.startsWith('o3') ||
+    norm.startsWith('o4')
+  ) {
+    return false;
+  }
+  if (norm.includes('-luna') || norm.includes('-reasoning')) {
+    return false;
+  }
+  return true;
+}
+
+async function callLlmWithTools(
+  candidates: LlmCandidate[],
   messages: ChatMessage[],
   tools: ReturnType<typeof mcpToolsToOpenAiSchema>,
   options: { timeoutMs?: number; maxTokens?: number; toolChoice?: 'auto' | 'none' } = {}
-): Promise<GroqTurnResponse | null> {
-  const modelsToTry = [GROQ_PRIMARY_MODEL, ...GROQ_FALLBACK_MODELS];
+): Promise<LlmTurnResponse | null> {
+  const serializedInput = serializeChatMessagesForLog(messages);
 
-  for (const model of modelsToTry) {
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), options.timeoutMs ?? 11000);
+  for (const cand of candidates) {
+    const attemptFlags = modelSupportsTemperature(cand.provider, cand.model)
+      ? [true, false]
+      : [false];
 
-    try {
-      const body: Record<string, unknown> = {
-        model,
-        temperature: 0,
-        max_completion_tokens: options.maxTokens ?? 1024,
-        messages,
-      };
-      if (tools.length > 0 && options.toolChoice !== 'none') {
-        body.tools = tools;
-        body.tool_choice = 'auto';
-      }
-      if (model.startsWith('openai/gpt-oss')) {
-        body.reasoning_effort = 'low';
-      }
+    for (const includeTemp of attemptFlags) {
+      const controller = new AbortController();
+      const timeoutMs = !includeTemp ? Math.max(options.timeoutMs ?? 12000, 25000) : (options.timeoutMs ?? 15000);
+      const timer = setTimeout(() => controller.abort(), timeoutMs);
 
-      const res = await fetch('https://api.groq.com/openai/v1/chat/completions', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${apiKey}`,
-        },
-        body: JSON.stringify(body),
-        signal: controller.signal,
-      });
-
-      if (!res.ok) {
-        continue;
-      }
-
-      const data = (await res.json()) as {
-        choices?: {
-          message?: {
-            role?: 'assistant';
-            content?: string | null;
-            tool_calls?: OpenAiToolCall[];
-          };
-        }[];
-      };
-      const msg = data?.choices?.[0]?.message;
-      if (msg && (msg.content || (msg.tool_calls && msg.tool_calls.length > 0))) {
-        return {
-          modelUsed: model,
-          message: {
-            role: 'assistant',
-            content: msg.content ?? null,
-            tool_calls: msg.tool_calls,
-          },
+      try {
+        const body: Record<string, unknown> = {
+          model: cand.model,
+          messages,
+          max_completion_tokens: !includeTemp ? Math.max(options.maxTokens ?? 1024, 2048) : (options.maxTokens ?? 1024),
         };
+        if (includeTemp) {
+          body.temperature = 0;
+        }
+        if (tools.length > 0 && options.toolChoice !== 'none') {
+          body.tools = tools;
+          body.tool_choice = 'auto';
+        }
+        if (cand.provider === 'groq' && cand.model.startsWith('openai/gpt-oss')) {
+          body.reasoning_effort = 'low';
+        }
+
+        const res = await fetch(cand.endpointUrl, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${cand.apiKey}`,
+          },
+          body: JSON.stringify(body),
+          signal: controller.signal,
+        });
+
+        if (!res.ok) {
+          const errText = await res.text().catch(() => '');
+          logLlmApiCallNode(
+            cand.apiType,
+            cand.model,
+            serializedInput,
+            `ERROR HTTP ${res.status}: ${errText.slice(0, 400)}`
+          );
+          const errLower = errText.toLowerCase();
+          if (
+            includeTemp &&
+            res.status === 400 &&
+            errLower.includes('temperature') &&
+            (errLower.includes('unsupported') || errLower.includes('not supported'))
+          ) {
+            continue;
+          }
+          break;
+        }
+
+        const data = (await res.json()) as {
+          choices?: {
+            message?: {
+              role?: 'assistant';
+              content?: string | null;
+              tool_calls?: OpenAiToolCall[];
+            };
+          }[];
+        };
+        const msg = data?.choices?.[0]?.message;
+        const serializedOutput = JSON.stringify({
+          content: msg?.content ?? '',
+          ...(msg?.tool_calls && msg.tool_calls.length > 0 ? { tool_calls: msg.tool_calls } : {}),
+        });
+        logLlmApiCallNode(cand.apiType, cand.model, serializedInput, serializedOutput);
+
+        if (msg && (msg.content || (msg.tool_calls && msg.tool_calls.length > 0))) {
+          return {
+            provider: cand.provider,
+            modelUsed: cand.model,
+            message: {
+              role: 'assistant',
+              content: msg.content ?? null,
+              tool_calls: msg.tool_calls,
+            },
+          };
+        }
+        break;
+      } catch (err) {
+        logLlmApiCallNode(
+          cand.apiType,
+          cand.model,
+          serializedInput,
+          `ERROR: ${err instanceof Error ? err.message : String(err)}`
+        );
+        break;
+      } finally {
+        clearTimeout(timer);
       }
-    } catch {
-      // Try next supported model
-    } finally {
-      clearTimeout(timer);
     }
   }
 
@@ -219,18 +322,21 @@ async function callGroqWithTools(
 export interface AgentOrchestratorConfig {
   mcpRuntime: BudgetMcpRuntime;
   constraints: OperationalConstraints;
+  getOpenAiApiKey?: () => string | null;
   getApiKey: () => string | null;
 }
 
 /**
- * Real Agentic Framework backed by Groq LLM Function-Calling + Model Context Protocol (MCP).
+ * Real Agentic Framework backed by OpenAI (default) or Groq LLM Function-Calling + MCP.
  * The LLM discovers MCP tools dynamically, inspects telemetry & efficiency, issues strategic
  * segment/channel rebalancing directives to the MCP optimizer, validates guardrails via MCP,
- * and synthesizes an executive brief strictly grounded in MCP tool outputs.
+ * logs every outbound LLM call to CSV, and synthesizes an executive brief strictly grounded
+ * in MCP tool outputs.
  */
 export function createAgentOrchestrator({
   mcpRuntime,
   constraints,
+  getOpenAiApiKey,
   getApiKey,
 }: AgentOrchestratorConfig) {
   /**
@@ -260,6 +366,7 @@ export function createAgentOrchestrator({
     let validatedRunId: string | null = null;
     let llmNarrative: string | null = null;
     let modelUsed = GROQ_PRIMARY_MODEL;
+    let providerUsed: 'openai' | 'groq' | 'deterministic' = 'deterministic';
     let orchestrationMode: McpSessionMetadata['orchestrationMode'] = 'mcp_deterministic_fallback';
 
     const executeMcpTool = async (
@@ -323,9 +430,11 @@ export function createAgentOrchestrator({
       return res;
     };
 
-    const apiKey = params.skipLlm ? null : getApiKey();
+    const openAiKey = params.skipLlm ? null : (getOpenAiApiKey?.() ?? null);
+    const groqKey = params.skipLlm ? null : getApiKey();
+    const candidates = buildLlmCandidates(openAiKey, groqKey);
 
-    if (apiKey) {
+    if (candidates.length > 0) {
       const shockContext = params.customShock?.enabled
         ? `ACTIVE MARKET SHOCK OVERLAY: ${CHANNEL_LABELS[params.customShock.channel]} · ${TIER_LABELS[params.customShock.productTier]} (+${Math.round(params.customShock.cacIncreasePct * 100)}% CAC over ${params.customShock.durationDays} days).`
         : 'No synthetic shock overlay active; inspect live YTD telemetry for embedded shocks.';
@@ -355,12 +464,13 @@ ${params.objectiveHint ? `Additional Executive Focus: ${params.objectiveHint}` :
       let llmMadeToolCall = false;
 
       for (let turn = 0; turn < 5; turn++) {
-        const turnRes = await callGroqWithTools(apiKey, messages, openAiTools, {
-          timeoutMs: 11000,
+        const turnRes = await callLlmWithTools(candidates, messages, openAiTools, {
+          timeoutMs: 12000,
           maxTokens: 1024,
         });
         if (!turnRes) break;
         modelUsed = turnRes.modelUsed;
+        providerUsed = turnRes.provider;
 
         const assistantMsg = turnRes.message;
         messages.push({
@@ -466,12 +576,13 @@ ${params.objectiveHint ? `Additional Executive Focus: ${params.objectiveHint}` :
       trace: [...result.trace],
     };
 
-    if (llmNarrative) {
+    if (llmNarrative && providerUsed !== 'deterministic') {
+      const providerLabel = providerUsed === 'openai' ? 'OpenAI' : 'Groq';
       finalResult.executiveNarrative = llmNarrative;
-      finalResult.narrativeSource = 'groq';
+      finalResult.narrativeSource = providerUsed;
       const synthStep = finalResult.trace[finalResult.trace.length - 1];
       if (synthStep) {
-        synthStep.note = `Groq ${modelUsed} orchestrated ${toolCallsLog.length} live MCP tool calls and synthesized CFO brief strictly grounded in verified MCP outputs.`;
+        synthStep.note = `${providerLabel} ${modelUsed} orchestrated ${toolCallsLog.length} live MCP tool calls and synthesized CFO brief strictly grounded in verified MCP outputs.`;
       }
     }
 
@@ -479,6 +590,7 @@ ${params.objectiveHint ? `Additional Executive Focus: ${params.objectiveHint}` :
       serverName: mcpRuntime.serverName,
       protocolVersion: mcpRuntime.protocolVersion,
       orchestratorModel: orchestrationMode === 'llm_tool_calling' ? modelUsed : 'Deterministic MCP Supervisor',
+      orchestratorProvider: orchestrationMode === 'llm_tool_calling' ? providerUsed : 'deterministic',
       orchestrationMode,
       totalDurationMs: Math.max(1, Math.round(performance.now() - startedAt)),
       toolCallCount: toolCallsLog.length,
@@ -541,6 +653,7 @@ ${params.objectiveHint ? `Additional Executive Focus: ${params.objectiveHint}` :
     let latestScenarioId: string | null = null;
     let llmReply: string | null = null;
     let modelUsed = GROQ_PRIMARY_MODEL;
+    let providerUsed: 'openai' | 'groq' | 'deterministic' = 'deterministic';
     let orchestrationMode: McpSessionMetadata['orchestrationMode'] = 'mcp_deterministic_fallback';
 
     const executeMcpTool = async (
@@ -558,7 +671,10 @@ ${params.objectiveHint ? `Additional Executive Focus: ${params.objectiveHint}` :
         if (params.guardrailOverrides) {
           enrichedArgs.guardrailOverrides = params.guardrailOverrides;
         }
-        enrichedArgs.parsedBy = initiatedBy === 'llm_agent' ? 'groq' : 'deterministic';
+        enrichedArgs.parsedBy =
+          initiatedBy === 'llm_agent' && providerUsed !== 'deterministic'
+            ? providerUsed
+            : 'deterministic';
       }
 
       const res = await mcpRuntime.callTool(toolName, enrichedArgs);
@@ -584,8 +700,8 @@ ${params.objectiveHint ? `Additional Executive Focus: ${params.objectiveHint}` :
       return res;
     };
 
-    const apiKey = getApiKey();
-    if (apiKey) {
+    const candidates = buildLlmCandidates(getOpenAiApiKey?.() ?? null, getApiKey());
+    if (candidates.length > 0) {
       const systemPrompt = `You are the Executive Brainstorming Strategist Agent for FinEdge Digital India's Marketing Budget War Room.
 You have access to live MCP calculation tools. NEVER invent financial numbers.
 
@@ -610,12 +726,13 @@ When an executive proposes ANY rebalancing scenario (e.g., adding/cutting ₹ bu
 
       let llmCalledTool = false;
       for (let turn = 0; turn < 4; turn++) {
-        const turnRes = await callGroqWithTools(apiKey, messages, openAiTools, {
-          timeoutMs: 11000,
+        const turnRes = await callLlmWithTools(candidates, messages, openAiTools, {
+          timeoutMs: 12000,
           maxTokens: 1024,
         });
         if (!turnRes) break;
         modelUsed = turnRes.modelUsed;
+        providerUsed = turnRes.provider;
         const assistantMsg = turnRes.message;
         messages.push({
           role: 'assistant',
@@ -695,6 +812,7 @@ When an executive proposes ANY rebalancing scenario (e.g., adding/cutting ₹ bu
       serverName: mcpRuntime.serverName,
       protocolVersion: mcpRuntime.protocolVersion,
       orchestratorModel: orchestrationMode === 'llm_tool_calling' ? modelUsed : 'Deterministic MCP Supervisor',
+      orchestratorProvider: orchestrationMode === 'llm_tool_calling' ? providerUsed : 'deterministic',
       orchestrationMode,
       totalDurationMs: Math.max(1, Math.round(performance.now() - startedAt)),
       toolCallCount: toolCallsLog.length,
@@ -705,7 +823,7 @@ When an executive proposes ANY rebalancing scenario (e.g., adding/cutting ₹ bu
     return {
       ...scenario,
       assistantReply: llmReply ?? scenario.assistantReply,
-      replySource: llmReply ? 'groq' : 'deterministic',
+      replySource: llmReply && providerUsed !== 'deterministic' ? providerUsed : 'deterministic',
       simulatedOptimization: {
         ...scenario.simulatedOptimization,
         mcpSession,

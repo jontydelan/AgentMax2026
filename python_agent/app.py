@@ -15,9 +15,15 @@ from typing import Any, Literal
 
 from dotenv import load_dotenv
 from fastapi import FastAPI, HTTPException
+from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
 
-from agent import FinEdgeLangChainRuntime, get_groq_api_key
+from agent import (
+    FinEdgeLangChainRuntime,
+    get_default_llm_provider,
+    get_groq_api_key,
+    get_openai_api_key,
+)
 from engine import (
     ALL_CHANNELS,
     ALL_TIERS,
@@ -25,6 +31,7 @@ from engine import (
     generate_id,
     load_datasets,
 )
+from llm_logger import read_llm_log_csv
 
 # Load .env from project root (secrets come strictly from environment)
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
@@ -123,14 +130,42 @@ app = FastAPI(
 
 @app.get("/health")
 def health() -> dict[str, Any]:
+    _, log_rows = read_llm_log_csv()
     return {
         "status": "ok",
         "service": RUNTIME.server_name,
         "framework": RUNTIME.protocol_version,
+        "openaiConfigured": bool(get_openai_api_key()),
         "groqConfigured": bool(get_groq_api_key()),
+        "defaultLlmProvider": get_default_llm_provider(),
         "toolCount": len(RUNTIME.tools),
+        "llmLogRowCount": log_rows,
         "datasetRows": {"annualPlan": len(ANNUAL_PLAN), "dailyMetrics": len(DAILY_METRICS)},
     }
+
+
+@app.get("/api/logs/llm-calls/summary")
+def get_llm_logs_summary() -> dict[str, Any]:
+    _, row_count = read_llm_log_csv()
+    return {
+        "fileName": "finedge_llm_api_calls.csv",
+        "columns": ["date", "time", "api_type", "model", "input", "output"],
+        "rowCount": row_count,
+        "defaultLlmProvider": get_default_llm_provider(),
+        "openaiConfigured": bool(get_openai_api_key()),
+        "groqConfigured": bool(get_groq_api_key()),
+    }
+
+
+@app.get("/api/logs/llm-calls.csv")
+def download_llm_logs_csv() -> FileResponse:
+    csv_path, _ = read_llm_log_csv()
+    return FileResponse(
+        path=str(csv_path),
+        media_type="text/csv; charset=utf-8",
+        filename="finedge_llm_api_calls.csv",
+        headers={"Cache-Control": "no-store"},
+    )
 
 
 @app.get("/api/mcp/tools")
@@ -165,7 +200,9 @@ def get_dataset() -> dict[str, Any]:
         "metadata": CONSTRAINTS["metadata"],
         "constraints": CONSTRAINTS,
         "presets": TIMELINE_PRESETS,
+        "openaiConfigured": bool(get_openai_api_key()),
         "groqConfigured": bool(get_groq_api_key()),
+        "defaultLlmProvider": get_default_llm_provider(),
         "mcpServer": {
             "serverName": RUNTIME.server_name,
             "protocolVersion": RUNTIME.protocol_version,

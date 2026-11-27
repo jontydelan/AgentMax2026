@@ -43,9 +43,17 @@ from engine import (
     run_scenario_sandbox,
 )
 
+from llm_logger import (
+    extract_text_from_content,
+    log_llm_api_call,
+    serialize_ai_output_for_log,
+    serialize_messages_for_log,
+)
+
 SERVER_NAME = "finedge-python-langchain-agent"
 PROTOCOL_VERSION = "LangChain 1.5 + FastAPI (Python 3.11)"
 GROQ_BASE_URL = "https://api.groq.com/openai/v1"
+OPENAI_FALLBACK_MODELS = ("gpt-4o-mini", "gpt-4o")
 GROQ_MODELS = ("openai/gpt-oss-120b", "openai/gpt-oss-20b", "qwen/qwen3.8-27b")
 
 ChannelLiteral = Literal["Paid_Search", "Programmatic_Display", "Paid_Social", "Affiliate_Partners"]
@@ -53,11 +61,100 @@ TierLiteral = Literal["Basic_Savings", "Credit_Cards", "Premium_Loans"]
 ActionLiteral = Literal["trim", "boost", "freeze", "auto"]
 
 
+def get_openai_api_key() -> str | None:
+    key = (os.environ.get("OPENAI_API_KEY") or os.environ.get("openai_api_key") or "").strip()
+    if not key or key == "MY_OPENAI_API_KEY":
+        return None
+    return key
+
+
 def get_groq_api_key() -> str | None:
     key = (os.environ.get("GROQ_API_KEY") or os.environ.get("groq_api_key") or "").strip()
     if not key or key == "MY_GROQ_API_KEY":
         return None
     return key
+
+
+def get_default_llm_provider() -> Literal["openai", "groq", "deterministic"]:
+    if get_openai_api_key():
+        return "openai"
+    if get_groq_api_key():
+        return "groq"
+    return "deterministic"
+
+
+def get_configured_llm_candidates() -> list[tuple[Literal["openai", "groq"], str, str, str | None]]:
+    """
+    Returns ordered (api_type, model, api_key, base_url) candidates.
+    OpenAI is ALWAYS prioritized first when OPENAI_API_KEY is available,
+    with Groq as secondary fallback when GROQ_API_KEY is available.
+    """
+    candidates: list[tuple[Literal["openai", "groq"], str, str, str | None]] = []
+
+    openai_key = get_openai_api_key()
+    if openai_key:
+        env_model = (os.environ.get("OPENAI_MODEL") or "gpt-4o-mini").strip() or "gpt-4o-mini"
+        seen: set[str] = set()
+        for m in (env_model, *OPENAI_FALLBACK_MODELS):
+            if m and m not in seen:
+                seen.add(m)
+                candidates.append(("openai", m, openai_key, None))
+
+    groq_key = get_groq_api_key()
+    if groq_key:
+        for m in GROQ_MODELS:
+            candidates.append(("groq", m, groq_key, GROQ_BASE_URL))
+
+    return candidates
+
+
+def model_supports_temperature(api_type: str, model_name: str) -> bool:
+    """
+    OpenAI reasoning and next-gen models (gpt-6*, gpt-5*, o1*, o3*, o4*, *-luna, *-reasoning)
+    reject the `temperature` parameter with HTTP 400 Unsupported parameter.
+    """
+    if api_type != "openai":
+        return True
+    norm = model_name.strip().lower()
+    disallowed_prefixes = ("gpt-6", "gpt-5", "o1", "o3", "o4")
+    if norm.startswith(disallowed_prefixes):
+        return False
+    if "-luna" in norm or "-reasoning" in norm:
+        return False
+    return True
+
+
+def build_langchain_llm_kwargs(
+    api_type: str,
+    model_name: str,
+    api_key: str,
+    base_url: str | None,
+    *,
+    include_temperature: bool | None = None,
+) -> dict[str, Any]:
+    use_temp = (
+        model_supports_temperature(api_type, model_name)
+        if include_temperature is None
+        else include_temperature
+    )
+    extra_kwargs: dict[str, Any] = {}
+    if api_type == "groq" and model_name.startswith("openai/gpt-oss"):
+        extra_kwargs["reasoning_effort"] = "low"
+
+    llm_kwargs: dict[str, Any] = {
+        "model": model_name,
+        "api_key": api_key,
+        "max_completion_tokens": 2048 if not use_temp else 1024,
+        "timeout": 25.0 if not use_temp else 15.0,
+        "max_retries": 0,
+    }
+    if use_temp:
+        llm_kwargs["temperature"] = 0
+    if base_url:
+        llm_kwargs["base_url"] = base_url
+    if extra_kwargs:
+        llm_kwargs["model_kwargs"] = extra_kwargs
+    return llm_kwargs
 
 
 # ---------------------------------------------------------------------------
@@ -136,7 +233,7 @@ class SimulateScenarioInput(BaseModel):
     segmentActions: list[SegmentActionSchema] | None = None
     guardrailOverrides: GuardrailOverridesSchema | None = None
     customShock: ShockOverlaySchema | None = None
-    parsedBy: Literal["groq", "deterministic"] = "groq"
+    parsedBy: Literal["openai", "groq", "deterministic"] = "openai"
 
 
 def _summarize_tool_result(tool_name: str, parsed: dict[str, Any]) -> dict[str, Any]:
@@ -614,37 +711,56 @@ class FinEdgeLangChainRuntime:
         self,
         messages: list[Any],
         allowed_tool_names: list[str],
-    ) -> tuple[AIMessage | None, str]:
-        api_key = get_groq_api_key()
-        if not api_key:
-            return None, "Deterministic LangChain Supervisor"
+    ) -> tuple[AIMessage | None, str, Literal["openai", "groq", "deterministic"]]:
+        candidates = get_configured_llm_candidates()
+        if not candidates:
+            return None, "Python LangChain Supervisor", "deterministic"
 
         selected_tools = [self.tools_by_name[n] for n in allowed_tool_names if n in self.tools_by_name]
+        input_log = serialize_messages_for_log(messages)
 
-        for model_name in GROQ_MODELS:
-            try:
-                extra_kwargs: dict[str, Any] = {}
-                if model_name.startswith("openai/gpt-oss"):
-                    extra_kwargs["reasoning_effort"] = "low"
+        for api_type, model_name, api_key, base_url in candidates:
+            attempt_flags = (
+                [True, False]
+                if model_supports_temperature(api_type, model_name)
+                else [False]
+            )
+            for include_temp in attempt_flags:
+                try:
+                    llm_kwargs = build_langchain_llm_kwargs(
+                        api_type,
+                        model_name,
+                        api_key,
+                        base_url,
+                        include_temperature=include_temp,
+                    )
+                    llm = ChatOpenAI(**llm_kwargs).bind_tools(selected_tools)
+                    ai_msg = llm.invoke(messages)
 
-                llm = ChatOpenAI(
-                    model=model_name,
-                    api_key=api_key,
-                    base_url=GROQ_BASE_URL,
-                    temperature=0,
-                    max_tokens=1024,
-                    timeout=11.0,
-                    max_retries=0,
-                    model_kwargs=extra_kwargs,
-                ).bind_tools(selected_tools)
+                    output_log = serialize_ai_output_for_log(ai_msg)
+                    log_llm_api_call(api_type, model_name, input_log, output_log or "[empty response]")
 
-                ai_msg = llm.invoke(messages)
-                if isinstance(ai_msg, AIMessage) and (ai_msg.content or ai_msg.tool_calls):
-                    return ai_msg, model_name
-            except Exception:
-                continue
+                    if isinstance(ai_msg, AIMessage) and (
+                        extract_text_from_content(ai_msg.content) or ai_msg.tool_calls
+                    ):
+                        return ai_msg, model_name, api_type
+                    break
+                except Exception as exc:
+                    err_str = str(exc)
+                    err_lower = err_str.lower()
+                    # Record failed attempts too so the audit log is complete (strip any key echoes)
+                    err_text = f"ERROR: {exc.__class__.__name__}: {err_str[:300]}"
+                    log_llm_api_call(api_type, model_name, input_log, err_text)
+                    # Self-heal: if an unknown/new model rejects `temperature`, retry immediately without it
+                    if (
+                        include_temp
+                        and "temperature" in err_lower
+                        and ("unsupported" in err_lower or "not supported" in err_lower)
+                    ):
+                        continue
+                    break
 
-        return None, "Deterministic LangChain Supervisor"
+        return None, "Python LangChain Supervisor", "deterministic"
 
     # ------------------------------------------------------------------
     # 1. Autonomous War Room Optimization Cycle (LangChain Agent Loop)
@@ -673,6 +789,7 @@ class FinEdgeLangChainRuntime:
         validated_run_id: str | None = None
         llm_narrative: str | None = None
         model_used = GROQ_MODELS[0]
+        provider_used: Literal["openai", "groq", "deterministic"] = "deterministic"
         orchestration_mode = "mcp_deterministic_fallback"
 
         def execute_tool(
@@ -721,7 +838,7 @@ class FinEdgeLangChainRuntime:
             })
             return res
 
-        if not skip_llm and get_groq_api_key():
+        if not skip_llm and get_configured_llm_candidates():
             shock_ctx = (
                 f"ACTIVE MARKET SHOCK OVERLAY: {CHANNEL_LABELS[custom_shock['channel']]} · "
                 f"{TIER_LABELS[custom_shock['productTier']]} (+{round(custom_shock['cacIncreasePct'] * 100)}% CAC over {custom_shock['durationDays']} days)."
@@ -750,15 +867,16 @@ class FinEdgeLangChainRuntime:
             llm_made_tool_call = False
 
             for _ in range(5):
-                ai_msg, used_model = self._invoke_langchain_llm(messages, allowed_tools)
+                ai_msg, used_model, used_provider = self._invoke_langchain_llm(messages, allowed_tools)
                 if not ai_msg:
                     break
                 model_used = used_model
+                provider_used = used_provider
                 messages.append(ai_msg)
 
                 if ai_msg.tool_calls:
                     llm_made_tool_call = True
-                    reasoning = str(ai_msg.content).strip() if ai_msg.content else None
+                    reasoning = extract_text_from_content(ai_msg.content) or None
                     for tc in ai_msg.tool_calls:
                         tc_name = tc.get("name", "")
                         tc_args = tc.get("args") or {}
@@ -767,7 +885,7 @@ class FinEdgeLangChainRuntime:
                         messages.append(ToolMessage(content=tool_out["rawText"], tool_call_id=tc_id, name=tc_name))
                     continue
 
-                text = str(ai_msg.content or "").strip()
+                text = extract_text_from_content(ai_msg.content)
                 if len(text) > 20:
                     llm_narrative = text
                 break
@@ -814,11 +932,12 @@ class FinEdgeLangChainRuntime:
 
         if llm_narrative:
             final_result["executiveNarrative"] = llm_narrative
-            final_result["narrativeSource"] = "groq"
+            final_result["narrativeSource"] = provider_used if provider_used in ("openai", "groq") else "groq"
             if final_result["trace"]:
                 final_result["trace"][-1] = dict(final_result["trace"][-1])
+                prov_label = "OpenAI" if provider_used == "openai" else "Groq"
                 final_result["trace"][-1]["note"] = (
-                    f"Python LangChain + Groq {model_used} orchestrated {len(tool_calls_log)} live tool calls "
+                    f"Python LangChain + {prov_label} {model_used} orchestrated {len(tool_calls_log)} live tool calls "
                     f"and synthesized CFO brief strictly grounded in verified Python computations."
                 )
 
@@ -826,6 +945,7 @@ class FinEdgeLangChainRuntime:
             "serverName": self.server_name,
             "protocolVersion": self.protocol_version,
             "orchestratorModel": model_used if orchestration_mode == "llm_tool_calling" else "Python LangChain Supervisor",
+            "orchestratorProvider": provider_used if orchestration_mode == "llm_tool_calling" else "deterministic",
             "orchestrationMode": orchestration_mode,
             "totalDurationMs": max(1, round((time.perf_counter() - started) * 1000)),
             "toolCallCount": len(tool_calls_log),
@@ -890,6 +1010,7 @@ class FinEdgeLangChainRuntime:
         latest_scenario_id: str | None = None
         llm_reply: str | None = None
         model_used = GROQ_MODELS[0]
+        provider_used: Literal["openai", "groq", "deterministic"] = "deterministic"
         orchestration_mode = "mcp_deterministic_fallback"
 
         def execute_tool(
@@ -907,7 +1028,11 @@ class FinEdgeLangChainRuntime:
                 enriched["userPrompt"] = prompt
                 if guardrail_overrides:
                     enriched["guardrailOverrides"] = guardrail_overrides
-                enriched["parsedBy"] = "groq" if initiated_by == "llm_agent" else "deterministic"
+                enriched["parsedBy"] = (
+                    provider_used
+                    if initiated_by == "llm_agent" and provider_used in ("openai", "groq")
+                    else ("groq" if initiated_by == "llm_agent" else "deterministic")
+                )
 
             res = self.invoke_tool(name, enriched)
             if name == "simulate_executive_scenario" and isinstance(res["parsed"].get("scenarioId"), str):
@@ -931,7 +1056,7 @@ class FinEdgeLangChainRuntime:
         sess_key = (session_id or "default").strip()[:64]
         prior_turns = list(history or self._chat_sessions.get(sess_key, []))[-6:]
 
-        if get_groq_api_key():
+        if get_configured_llm_candidates():
             sys_prompt = (
                 "You are the Executive Brainstorming Strategist Agent for FinEdge Digital India's Marketing Budget War Room, "
                 "powered by Python + LangChain. You hold natural multi-turn boardroom conversations AND execute verified "
@@ -963,15 +1088,16 @@ class FinEdgeLangChainRuntime:
 
             llm_called_tool = False
             for _ in range(4):
-                ai_msg, used_model = self._invoke_langchain_llm(messages, allowed_tools)
+                ai_msg, used_model, used_provider = self._invoke_langchain_llm(messages, allowed_tools)
                 if not ai_msg:
                     break
                 model_used = used_model
+                provider_used = used_provider
                 messages.append(ai_msg)
 
                 if ai_msg.tool_calls:
                     llm_called_tool = True
-                    reasoning = str(ai_msg.content).strip() if ai_msg.content else None
+                    reasoning = extract_text_from_content(ai_msg.content) or None
                     for tc in ai_msg.tool_calls:
                         tc_name = tc.get("name", "")
                         tc_args = tc.get("args") or {}
@@ -980,7 +1106,7 @@ class FinEdgeLangChainRuntime:
                         messages.append(ToolMessage(content=tool_out["rawText"], tool_call_id=tc_id, name=tc_name))
                     continue
 
-                text = str(ai_msg.content or "").strip()
+                text = extract_text_from_content(ai_msg.content)
                 if len(text) > 15:
                     llm_reply = text
                 break
@@ -1033,6 +1159,7 @@ class FinEdgeLangChainRuntime:
             "serverName": self.server_name,
             "protocolVersion": self.protocol_version,
             "orchestratorModel": model_used if orchestration_mode == "llm_tool_calling" else "Python LangChain Supervisor",
+            "orchestratorProvider": provider_used if orchestration_mode == "llm_tool_calling" else "deterministic",
             "orchestrationMode": orchestration_mode,
             "totalDurationMs": max(1, round((time.perf_counter() - started) * 1000)),
             "toolCallCount": len(tool_calls_log),
@@ -1046,7 +1173,7 @@ class FinEdgeLangChainRuntime:
         return {
             **scenario,
             "assistantReply": final_reply,
-            "replySource": "groq" if llm_reply else "deterministic",
+            "replySource": (provider_used if provider_used in ("openai", "groq") else "groq") if llm_reply else "deterministic",
             "simulatedOptimization": sim_opt,
             "mcpSession": mcp_session,
         }

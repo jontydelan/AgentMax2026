@@ -18,7 +18,9 @@ import { ChatTurn, ScenarioCopilot } from './components/ScenarioCopilot.tsx';
 
 interface DatasetResponse {
   presets: TimelinePreset[];
+  openaiConfigured?: boolean;
   groqConfigured: boolean;
+  defaultLlmProvider?: 'openai' | 'groq' | 'deterministic';
   initialOptimization: OptimizationResult;
   auditLedger: CommittedPlanRecord[];
 }
@@ -240,7 +242,7 @@ export default function App() {
       lockedChannels,
       customShock: activeWarRoomShock,
     });
-    showNotice('Multi-agent optimization cycle refreshed with Groq executive synthesis.');
+    showNotice('Multi-agent optimization cycle refreshed with live LLM executive synthesis.');
   };
 
   const handleRunShockTest = async (shock: CustomShock) => {
@@ -346,7 +348,11 @@ export default function App() {
           text: data.assistantReply,
           meta: `${data.params.scenarioName} · ${
             data.mcpSession?.orchestrationMode === 'llm_tool_calling'
-              ? `LangChain + Groq (${data.mcpSession.orchestratorModel})`
+              ? `LangChain + ${
+                  data.mcpSession.orchestratorProvider === 'openai' || data.replySource === 'openai'
+                    ? 'OpenAI'
+                    : 'Groq'
+                } (${data.mcpSession.orchestratorModel})`
               : data.mcpSession?.orchestratorModel || 'Python LangChain'
           } · ${data.mcpSession?.toolCallCount ?? 1} Tool${
             (data.mcpSession?.toolCallCount ?? 1) === 1 ? '' : 's'

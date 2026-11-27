@@ -9,4 +9,5 @@ coverage/
 python_agent/.venv/
 **/__pycache__/
 *.pyc
+logs/
 

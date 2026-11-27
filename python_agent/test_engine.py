@@ -121,6 +121,153 @@ class PythonLangChainServiceTests(unittest.TestCase):
         self.assertLess(aff_c["simulatedInr"], aff_c["baselineInr"])
         self.assertGreater(soc_c["simulatedInr"], soc_c["baselineInr"])
 
+    def test_openai_is_default_provider_when_configured(self) -> None:
+        import os
+        from unittest.mock import patch
+        from agent import get_configured_llm_candidates, get_default_llm_provider
+
+        with patch.dict(
+            os.environ,
+            {
+                "OPENAI_API_KEY": "sk-test-openai-key",
+                "OPENAI_MODEL": "gpt-4o-mini",
+                "GROQ_API_KEY": "gsk-test-groq-key",
+            },
+            clear=False,
+        ):
+            self.assertEqual(get_default_llm_provider(), "openai")
+            candidates = get_configured_llm_candidates()
+            self.assertGreaterEqual(len(candidates), 3)
+            self.assertEqual(candidates[0][0], "openai")
+            self.assertEqual(candidates[0][1], "gpt-4o-mini")
+            # Groq remains available as secondary fallback
+            self.assertTrue(any(c[0] == "groq" for c in candidates))
+
+        with patch.dict(
+            os.environ,
+            {"OPENAI_API_KEY": "", "GROQ_API_KEY": "gsk-test-groq-key"},
+            clear=False,
+        ):
+            self.assertEqual(get_default_llm_provider(), "groq")
+            candidates = get_configured_llm_candidates()
+            self.assertEqual(candidates[0][0], "groq")
+
+    def test_llm_csv_logger_and_download_endpoints(self) -> None:
+        import csv
+        import io
+        import tempfile
+        from unittest.mock import patch
+        import llm_logger
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp_logs = Path(tmpdir).resolve()
+            tmp_csv = (tmp_logs / "llm_api_calls.csv").resolve()
+            with (
+                patch.object(llm_logger, "LOGS_DIR", tmp_logs),
+                patch.object(llm_logger, "LOG_CSV_PATH", tmp_csv),
+            ):
+                llm_logger.log_llm_api_call(
+                    api_type="openai",
+                    model="gpt-4o-mini",
+                    input_payload="=SUM(A1:A2) test prompt",
+                    output_payload="Recommended shifting ₹12L out of Affiliate.",
+                )
+
+                client = TestClient(app)
+                summary = client.get("/api/logs/llm-calls/summary")
+                self.assertEqual(summary.status_code, 200)
+                s_body = summary.json()
+                self.assertEqual(s_body["rowCount"], 1)
+                self.assertEqual(
+                    s_body["columns"],
+                    ["date", "time", "api_type", "model", "input", "output"],
+                )
+
+                csv_res = client.get("/api/logs/llm-calls.csv")
+                self.assertEqual(csv_res.status_code, 200)
+                self.assertIn("text/csv", csv_res.headers.get("content-type", ""))
+
+                rows = list(csv.reader(io.StringIO(csv_res.text)))
+                self.assertEqual(rows[0], ["date", "time", "api_type", "model", "input", "output"])
+                self.assertEqual(len(rows), 2)
+                self.assertEqual(rows[1][2], "openai")
+                self.assertEqual(rows[1][3], "gpt-4o-mini")
+                # Formula-injection guard prefixes leading '=' with single quote
+                self.assertTrue(rows[1][4].startswith("'=SUM"))
+                self.assertIn("Recommended shifting", rows[1][5])
+
+    def test_gpt_6_luna_omits_temperature_and_retries_unsupported_temp(self) -> None:
+        import os
+        import tempfile
+        from unittest.mock import MagicMock, patch
+        from langchain_core.messages import AIMessage, HumanMessage
+        from langchain_openai import ChatOpenAI
+        import agent as agent_mod
+        import llm_logger
+
+        self.assertFalse(agent_mod.model_supports_temperature("openai", "gpt-6-luna"))
+        self.assertFalse(agent_mod.model_supports_temperature("openai", "gpt-5-mini"))
+        self.assertFalse(agent_mod.model_supports_temperature("openai", "o3-mini"))
+        self.assertTrue(agent_mod.model_supports_temperature("openai", "gpt-4o-mini"))
+        self.assertTrue(agent_mod.model_supports_temperature("groq", "openai/gpt-oss-120b"))
+
+        luna_kwargs = agent_mod.build_langchain_llm_kwargs("openai", "gpt-6-luna", "sk-test", None)
+        self.assertNotIn("temperature", luna_kwargs)
+        self.assertGreaterEqual(luna_kwargs["max_completion_tokens"], 2048)
+        client_obj = ChatOpenAI(**luna_kwargs)
+        self.assertNotIn("temperature", client_obj._default_params)
+
+        # Verify self-healing retry for any future model name that unexpectedly rejects `temperature`
+        seen_kwargs: list[dict] = []
+
+        def fake_chat_openai(**kwargs):
+            seen_kwargs.append(dict(kwargs))
+            bound = MagicMock()
+            if "temperature" in kwargs:
+                bound.invoke.side_effect = Exception(
+                    "Error code: 400 - Unsupported parameter: 'temperature' is not supported with this model."
+                )
+            else:
+                bound.invoke.return_value = AIMessage(content="Verified executive synthesis.")
+            inst = MagicMock()
+            inst.bind_tools.return_value = bound
+            return inst
+
+        rt = FinEdgeLangChainRuntime(DAILY_METRICS, ANNUAL_PLAN, CONSTRAINTS)
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp_logs = Path(tmpdir).resolve()
+            tmp_csv = (tmp_logs / "llm_api_calls.csv").resolve()
+            with (
+                patch.object(llm_logger, "LOGS_DIR", tmp_logs),
+                patch.object(llm_logger, "LOG_CSV_PATH", tmp_csv),
+                patch.dict(
+                    os.environ,
+                    {"OPENAI_API_KEY": "sk-test", "OPENAI_MODEL": "gpt-custom-future", "GROQ_API_KEY": ""},
+                    clear=False,
+                ),
+                patch.object(agent_mod, "ChatOpenAI", side_effect=fake_chat_openai),
+            ):
+                ai_msg, model_used, provider_used = rt._invoke_langchain_llm(
+                    [HumanMessage(content="Test")], ["inspect_telemetry_and_anomalies"]
+                )
+                self.assertIsNotNone(ai_msg)
+                self.assertEqual(model_used, "gpt-custom-future")
+                self.assertEqual(provider_used, "openai")
+                self.assertEqual(len(seen_kwargs), 2)
+                self.assertIn("temperature", seen_kwargs[0])
+                self.assertNotIn("temperature", seen_kwargs[1])
+
+        # Verify Responses API reasoning blocks with encrypted_content are stripped cleanly
+        structured_content = [
+            {"id": "rs_123", "type": "reasoning", "summary": [], "encrypted_content": "gAAAA_opaque"},
+            {"type": "text", "text": "Shifted ₹1.21 Cr out of Paid Search to lift FY26 ROAS to 3.74x."},
+        ]
+        extracted = llm_logger.extract_text_from_content(structured_content)
+        self.assertEqual(extracted, "Shifted ₹1.21 Cr out of Paid Search to lift FY26 ROAS to 3.74x.")
+        self.assertNotIn("encrypted_content", extracted)
+
 
 if __name__ == "__main__":
     unittest.main()
+
+

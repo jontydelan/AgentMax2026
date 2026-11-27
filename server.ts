@@ -21,15 +21,29 @@ import {
 } from './src/engine/dataLoader.ts';
 import { createBudgetMcpRuntime } from './src/mcp/budgetMcpServer.ts';
 import { createAgentOrchestrator } from './src/mcp/agentOrchestrator.ts';
+import { readLlmLogCsvNode } from './src/mcp/llmCsvLogger.ts';
 
 // Load standard server-side environment variables (.env or injected runtime secrets)
 dotenv.config();
+
+function getOpenAiApiKey(): string | null {
+  const key = process.env.OPENAI_API_KEY || process.env.openai_api_key || '';
+  const trimmed = key.trim();
+  if (!trimmed || trimmed === 'MY_OPENAI_API_KEY') return null;
+  return trimmed;
+}
 
 function getGroqApiKey(): string | null {
   const key = process.env.GROQ_API_KEY || process.env.groq_api_key || '';
   const trimmed = key.trim();
   if (!trimmed || trimmed === 'MY_GROQ_API_KEY') return null;
   return trimmed;
+}
+
+function getDefaultLlmProvider(): 'openai' | 'groq' | 'deterministic' {
+  if (getOpenAiApiKey()) return 'openai';
+  if (getGroqApiKey()) return 'groq';
+  return 'deterministic';
 }
 
 /**
@@ -250,6 +264,7 @@ async function startServer() {
   const orchestrator = createAgentOrchestrator({
     mcpRuntime,
     constraints,
+    getOpenAiApiKey,
     getApiKey: getGroqApiKey,
   });
   const allowedMcpToolNames = new Set((await mcpRuntime.listToolsRaw()).map((t) => t.name));
@@ -264,8 +279,66 @@ async function startServer() {
       activeBackend: liveHealth ? 'python_langchain' : 'node_mcp_fallback',
       pythonAgentUrl: pythonSvc.baseUrl,
       pythonHealth: liveHealth,
+      openaiConfigured: Boolean(getOpenAiApiKey()),
       groqConfigured: Boolean(getGroqApiKey()),
+      defaultLlmProvider: getDefaultLlmProvider(),
     });
+  });
+
+  // Audited LLM API Call CSV Log Summary & Download
+  app.get('/api/logs/llm-calls/summary', async (_req: Request, res: Response) => {
+    const proxied = await proxyToPython(pythonSvc.baseUrl, '/api/logs/llm-calls/summary');
+    if (proxied.ok) {
+      res.status(proxied.status).json(proxied.data);
+      return;
+    }
+    try {
+      const { rowCount } = readLlmLogCsvNode();
+      res.json({
+        filename: 'finedge_llm_api_calls.csv',
+        columns: ['date', 'time', 'api_type', 'model', 'input', 'output'],
+        rowCount,
+        downloadPath: '/api/logs/llm-calls.csv',
+      });
+    } catch (err) {
+      res.status(500).json({
+        error: err instanceof Error ? err.message : 'Unable to inspect LLM call log.',
+      });
+    }
+  });
+
+  app.get('/api/logs/llm-calls.csv', async (_req: Request, res: Response) => {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 8000);
+    try {
+      const pyRes = await fetch(`${pythonSvc.baseUrl}/api/logs/llm-calls.csv`, {
+        signal: controller.signal,
+      });
+      if (pyRes.ok) {
+        const csvText = await pyRes.text();
+        res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+        res.setHeader('Content-Disposition', 'attachment; filename="finedge_llm_api_calls.csv"');
+        res.setHeader('Cache-Control', 'no-store');
+        res.status(200).send(csvText);
+        return;
+      }
+    } catch {
+      // Fall back to shared local CSV file
+    } finally {
+      clearTimeout(timer);
+    }
+
+    try {
+      const { content } = readLlmLogCsvNode();
+      res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+      res.setHeader('Content-Disposition', 'attachment; filename="finedge_llm_api_calls.csv"');
+      res.setHeader('Cache-Control', 'no-store');
+      res.status(200).send(content);
+    } catch (err) {
+      res.status(500).json({
+        error: err instanceof Error ? err.message : 'Unable to read LLM call CSV log.',
+      });
+    }
   });
 
   // 0. Tool Discovery & Direct Tool Invocation
@@ -344,7 +417,9 @@ async function startServer() {
         metadata: constraints.metadata,
         constraints,
         presets: TIMELINE_PRESETS,
+        openaiConfigured: Boolean(getOpenAiApiKey()),
         groqConfigured: Boolean(getGroqApiKey()),
+        defaultLlmProvider: getDefaultLlmProvider(),
         mcpServer: {
           serverName: mcpRuntime.serverName,
           protocolVersion: mcpRuntime.protocolVersion,

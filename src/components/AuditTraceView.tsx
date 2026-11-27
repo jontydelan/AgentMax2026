@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useCallback, useEffect, useState } from 'react';
 import {
   ChevronDown,
   ChevronRight,
@@ -7,6 +7,8 @@ import {
   XCircle,
   Cpu,
   Terminal,
+  Download,
+  FileSpreadsheet,
 } from 'lucide-react';
 import {
   CommittedPlanRecord,
@@ -29,11 +31,110 @@ export function AuditTraceView({
   const [expandedMcpCallId, setExpandedMcpCallId] = useState<string | null>(
     optimization.mcpSession?.toolCalls[0]?.callId ?? null
   );
+  const [llmLogCount, setLlmLogCount] = useState<number | null>(null);
+  const [isDownloadingCsv, setIsDownloadingCsv] = useState<boolean>(false);
+  const [csvDownloadError, setCsvDownloadError] = useState<string | null>(null);
 
   const mcpSession = optimization.mcpSession;
 
+  const refreshLogSummary = useCallback(async () => {
+    try {
+      const res = await fetch('/api/logs/llm-calls/summary', { cache: 'no-store' });
+      if (!res.ok) return;
+      const data = (await res.json()) as { rowCount?: number };
+      if (typeof data.rowCount === 'number') {
+        setLlmLogCount(data.rowCount);
+      }
+    } catch {
+      // ignore transient summary fetch failure
+    }
+  }, []);
+
+  useEffect(() => {
+    refreshLogSummary();
+  }, [optimization.runId, refreshLogSummary]);
+
+  const handleDownloadLlmLogCsv = async () => {
+    try {
+      setIsDownloadingCsv(true);
+      setCsvDownloadError(null);
+      const res = await fetch('/api/logs/llm-calls.csv', { cache: 'no-store' });
+      if (!res.ok) {
+        throw new Error(`CSV download failed (${res.status})`);
+      }
+      const csvText = await res.text();
+      const blob = new Blob([csvText], { type: 'text/csv;charset=utf-8;' });
+      const url = URL.createObjectURL(blob);
+      const link = document.createElement('a');
+      link.href = url;
+      link.download = 'finedge_llm_api_calls.csv';
+      document.body.appendChild(link);
+      link.click();
+      document.body.removeChild(link);
+      URL.revokeObjectURL(url);
+      refreshLogSummary();
+    } catch (err) {
+      setCsvDownloadError(
+        err instanceof Error ? err.message : 'Unable to download LLM API call log.'
+      );
+    } finally {
+      setIsDownloadingCsv(false);
+    }
+  };
+
+  const narrativeLabel =
+    optimization.narrativeSource === 'openai'
+      ? `OpenAI ${mcpSession?.orchestratorModel ?? 'gpt-4o-mini'}`
+      : optimization.narrativeSource === 'groq'
+        ? `Groq ${mcpSession?.orchestratorModel ?? 'openai/gpt-oss-120b'}`
+        : 'Deterministic Engine';
+
   return (
     <div className="space-y-5">
+      {/* Audited Outbound LLM API Call Log Export Strip */}
+      <section
+        aria-label="LLM API Call Audit Log Export"
+        className="bg-[#111827] border border-slate-800 rounded-lg px-4 py-3.5 flex flex-wrap items-center justify-between gap-3"
+      >
+        <div className="flex items-center gap-3 min-w-0">
+          <div className="w-8 h-8 rounded-md bg-teal-950/70 border border-teal-800/70 flex items-center justify-center shrink-0">
+            <FileSpreadsheet className="w-4 h-4 text-teal-400" />
+          </div>
+          <div className="min-w-0">
+            <h2 className="text-sm font-semibold text-slate-100">
+              LLM API Call Audit Log (CSV)
+            </h2>
+            <p className="text-xs text-slate-400 mt-0.5">
+              Every outbound OpenAI / Groq LLM request is automatically recorded with{' '}
+              <span className="font-mono text-slate-300">
+                date, time, api_type, model, input, output
+              </span>
+              {llmLogCount !== null && (
+                <>
+                  {' '}
+                  ·{' '}
+                  <span className="font-mono tabular-nums text-teal-300 font-semibold">
+                    {llmLogCount} {llmLogCount === 1 ? 'call' : 'calls'} logged
+                  </span>
+                </>
+              )}
+            </p>
+            {csvDownloadError && (
+              <p className="text-xs text-red-400 mt-1">{csvDownloadError}</p>
+            )}
+          </div>
+        </div>
+        <button
+          type="button"
+          onClick={handleDownloadLlmLogCsv}
+          disabled={isDownloadingCsv}
+          className="inline-flex items-center gap-2 px-3.5 py-2 rounded-md bg-teal-600 hover:bg-teal-500 disabled:opacity-60 text-slate-950 text-xs font-semibold transition-colors cursor-pointer shrink-0"
+        >
+          <Download className="w-3.5 h-3.5" />
+          <span>{isDownloadingCsv ? 'Exporting CSV...' : 'Download LLM Call Log (CSV)'}</span>
+        </button>
+      </section>
+
       {/* Section 0: Live Model Context Protocol (MCP) Agent & Tool Execution */}
       {mcpSession && (
         <section
@@ -214,7 +315,7 @@ export function AuditTraceView({
             </p>
           </div>
           <span className="text-xs font-mono text-slate-400">
-            Narrative: {optimization.narrativeSource === 'groq' ? 'Groq openai/gpt-oss-120b (temp=0)' : 'Deterministic Engine'}
+            Narrative: {narrativeLabel}
           </span>
         </div>
 

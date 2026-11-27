@@ -280,6 +280,7 @@ export interface McpSessionMetadata {
   serverName: string;
   protocolVersion: string;
   orchestratorModel: string;
+  orchestratorProvider?: 'openai' | 'groq' | 'deterministic';
   orchestrationMode: 'llm_tool_calling' | 'mcp_deterministic_fallback';
   totalDurationMs: number;
   toolCallCount: number;
@@ -327,7 +328,7 @@ export interface ScenarioParams {
   priorityTiers: ProductTier[]; // boost weight on specified product tiers
   channelDirectives?: Partial<Record<Channel, AgentChannelDirective>>;
   segmentDirectives?: Record<string, AgentSegmentDirective>;
-  parsedBy: 'groq' | 'deterministic';
+  parsedBy: 'openai' | 'groq' | 'deterministic';
 }
 
 export interface YtdEntityPerformance {
@@ -435,7 +436,7 @@ export interface OptimizationResult {
   allGuardrailsPassed: boolean;
   trace: AgentTraceStep[];
   executiveNarrative: string;
-  narrativeSource: 'groq' | 'deterministic';
+  narrativeSource: 'openai' | 'groq' | 'deterministic';
   appliedOverrides: {
     maxBudgetShiftPct: number;
     zScoreCriticalThreshold: number;
@@ -451,7 +452,7 @@ export interface ScenarioResult {
   userPrompt: string;
   params: ScenarioParams;
   assistantReply: string;
-  replySource: 'groq' | 'deterministic';
+  replySource: 'openai' | 'groq' | 'deterministic';
   simulatedOptimization: OptimizationResult;
   comparison: {
     metric: string;

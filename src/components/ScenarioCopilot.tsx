@@ -87,7 +87,7 @@ export function ScenarioCopilot({
             Executive Brainstorming &amp; Natural-Language Rebalancing
           </h1>
           <p className="text-xs sm:text-sm text-slate-400 mt-1 max-w-2xl">
-            Ask any budget reallocation hypothesis in plain English — parsed by Groq, solved deterministically against FinEdge&apos;s {activeOptimization.cutoffDate} envelope, and scored for instant ROAS &amp; revenue impact without touching live spend.
+            Ask any budget reallocation hypothesis in plain English — orchestrated by our OpenAI / Groq LangChain agent, solved deterministically against FinEdge&apos;s {activeOptimization.cutoffDate} envelope, and scored for instant ROAS &amp; revenue impact without touching live spend.
           </p>
         </div>
       </div>
@@ -188,7 +188,7 @@ export function ScenarioCopilot({
             )}
             {isSimulating && (
               <div className="bg-[#0F172A] border border-slate-800 rounded-lg px-3.5 py-2.5 text-xs text-slate-400">
-                Parsing constraints with Groq and solving deterministic performance sandbox...
+                Orchestrating LangChain tools and solving deterministic performance sandbox...
               </div>
             )}
           </div>
@@ -355,10 +355,25 @@ export function ScenarioCopilot({
                 </span>
                 <span className="ml-auto font-mono text-slate-500">
                   {latestScenario.mcpSession?.orchestrationMode === 'llm_tool_calling'
-                    ? `Python LangChain + Groq · ${latestScenario.mcpSession.toolCallCount} Tools`
+                    ? `Python LangChain + ${
+                        latestScenario.mcpSession.orchestratorProvider === 'openai' ||
+                        latestScenario.replySource === 'openai'
+                          ? 'OpenAI'
+                          : 'Groq'
+                      } · ${latestScenario.mcpSession.toolCallCount} ${
+                        latestScenario.mcpSession.toolCallCount === 1 ? 'Tool' : 'Tools'
+                      }`
                     : latestScenario.mcpSession
-                      ? `${latestScenario.mcpSession.orchestratorModel} · ${latestScenario.mcpSession.toolCallCount} Tools`
-                      : `Parser: ${latestScenario.params.parsedBy === 'groq' ? 'Groq + Validator' : 'Deterministic'}`}
+                      ? `${latestScenario.mcpSession.orchestratorModel} · ${
+                          latestScenario.mcpSession.toolCallCount
+                        } ${latestScenario.mcpSession.toolCallCount === 1 ? 'Tool' : 'Tools'}`
+                      : `Parser: ${
+                          latestScenario.params.parsedBy === 'openai'
+                            ? 'OpenAI + Validator'
+                            : latestScenario.params.parsedBy === 'groq'
+                              ? 'Groq + Validator'
+                              : 'Deterministic'
+                        }`}
                 </span>
               </div>
 

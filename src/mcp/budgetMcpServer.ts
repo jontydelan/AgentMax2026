@@ -498,7 +498,7 @@ export async function createBudgetMcpRuntime(
         segmentActions: z.array(SegmentActionSchema).optional(),
         guardrailOverrides: GuardrailOverridesSchema,
         customShock: ShockInputSchema,
-        parsedBy: z.enum(['groq', 'deterministic']).default('groq'),
+        parsedBy: z.enum(['openai', 'groq', 'deterministic']).default('openai'),
       },
     },
     async ({
